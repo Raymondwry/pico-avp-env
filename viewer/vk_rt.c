@@ -1,6 +1,7 @@
 #include "vk_rt.h"
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -63,7 +64,7 @@ typedef struct {
     uint16_t buffer_count;
     SlotBuf buffers[8];
     VkShaderModule vert, frag;
-    VkPipeline pipeline;
+    VkPipeline pipeline, bake_pipeline;
 } Variant;
 
 typedef struct {
@@ -99,6 +100,9 @@ typedef struct {
     uint8_t kind[20];
     uint8_t opaque;
     float center[3], placement[16];
+    float low[3], high[3];
+    int owns_pipeline, fixed_position, full_coverage, covered, culled;
+    uint16_t inputs, stride;
     float args[20][4];
     char uniform_name[20][48];
     char mesh[160];
@@ -115,7 +119,9 @@ typedef struct {
     VkImageView *views;
     VkFramebuffer *posts;
     Image color, depth, rate; Buffer tiles; int focusX,focusY,tier;
-    VkFramebuffer scene_fb, graph_fb, direct[8], directGraph[8]; VkImage images[8], rendered;
+    Image terrain[2];
+    VkFramebuffer terrain_fb;
+    VkFramebuffer scene_fb, direct[8]; VkImage images[8], rendered;
 } Eye;
 
 struct VkRuntime {
@@ -136,9 +142,17 @@ struct VkRuntime {
     Interaction interaction;
     Image atlas;
     VkSampler sampler, water_sampler, post_sampler, graph_samplers[16];
-    VkRenderPass scene_pass, post_pass, graph_pass;
+    VkRenderPass scene_pass, post_pass;
+    VkDescriptorSetLayout input_layout;
+    int tile_hdr;
     VkShaderModule post_vert, post_frag;
     VkPipeline post_pipeline;
+    VkRenderPass terrain_pass;
+    VkPipeline terrain_pipeline;
+    VkPipelineLayout terrain_layout;
+    VkDescriptorSet terrain_sets[4];
+    VkSampler terrain_sampler;
+    int cache_mode, cache_failed;
     int direct; int rates; Buffer global, view, zeros, staging;
     Image dummy2d, dummycube, dummy3d, dummyarray;
     Eye eyes[2];
@@ -151,6 +165,7 @@ struct VkRuntime {
     GraphDraw *graphs;
     uint32_t graph_count;
     uint32_t graph_order[320], ordered_graphs;
+    int logged_graphs;
     uint32_t push_bytes;
     float far_plane;
     int night;
@@ -266,9 +281,32 @@ static void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkIm
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
+static char pack_root[1024];
+JNIEXPORT void JNICALL Java_local_pico_horizon_ViewXR_setPackRoot(JNIEnv *env,jobject owner,jstring root) {
+    const char *s=root?(*env)->GetStringUTFChars(env,root,NULL):NULL;
+    pack_root[0]=0;
+    if(s){
+        if(strlen(s)<sizeof(pack_root))strcpy(pack_root,s);
+        (*env)->ReleaseStringUTFChars(env,root,s);
+    }
+}
+
 static uint8_t *read_asset(AAssetManager *manager, const char *path, size_t *size) {
     AAsset *asset = AAssetManager_open(manager, path, 3);
-    if (!asset) return NULL;
+    if (!asset) {
+        if(!pack_root[0] || path[0]=='/' || strstr(path,".."))return NULL;
+        char full[2048];
+        int n=snprintf(full,sizeof(full),"%s/%s",pack_root,path);
+        if(n<0 || (size_t)n>=sizeof(full))return NULL;
+        FILE *file=fopen(full,"rb");
+        if(!file)return NULL;
+        long len=fseek(file,0,SEEK_END)==0?ftell(file):-1;
+        uint8_t *bytes=len>0 && !fseek(file,0,SEEK_SET)?malloc(len):NULL;
+        if(bytes && fread(bytes,1,len,file)!=(size_t)len){free(bytes);bytes=NULL;}
+        fclose(file);
+        if(bytes)*size=len;
+        return bytes;
+    }
     long length = AAsset_getLength(asset);
     uint8_t *data = malloc((size_t)length);
     long got = 0;
@@ -514,7 +552,14 @@ static int create_pipeline(VkRuntime *rt, Variant *variant) {
     if(rt->direct)blend_attachment.colorWriteMask=7; // Preserve the immersion alpha from the clear.
     VkPipelineFragmentShadingRateStateCreateInfoKHR rate={VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR,info.pNext,{1,1},{VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR}};
     if(rt->rates)info.pNext=&rate;
-    return vkCreateGraphicsPipelines(rt->device, VK_NULL_HANDLE, 1, &info, NULL, &variant->pipeline) == VK_SUCCESS;
+    if(vkCreateGraphicsPipelines(rt->device,VK_NULL_HANDLE,1,&info,NULL,&variant->pipeline)!=VK_SUCCESS)return 0;
+    // The single-subpass cache pass is not compatible with the two-subpass scene.
+    if(rt->tile_hdr && rt->terrain_pass && !variant->state && !strncmp(variant->name,"ark_base_",9)){
+        info.renderPass=rt->terrain_pass;
+        if(vkCreateGraphicsPipelines(rt->device,VK_NULL_HANDLE,1,&info,NULL,&variant->bake_pipeline)!=VK_SUCCESS)
+            rt->cache_failed=1;
+    }
+    return 1;
 }
 
 static int create_post_pipeline(VkRuntime *rt,AAssetManager *manager) {
@@ -540,20 +585,41 @@ static int create_post_pipeline(VkRuntime *rt,AAssetManager *manager) {
         .pMultisampleState = &multisample, .pDepthStencilState = &depth, .pColorBlendState = &blend,
         .pDynamicState = &dynamic, .layout = rt->post_layout, .renderPass = rt->post_pass,
     };
+    if(rt->tile_hdr){
+        info.renderPass=rt->scene_pass;
+        info.subpass=1;
+    }
     if(vkCreateGraphicsPipelines(rt->device,VK_NULL_HANDLE,1,&info,NULL,&rt->post_pipeline)!=VK_SUCCESS)return 0;
+    info.subpass=0;
     VkPushConstantRange push={VK_SHADER_STAGE_VERTEX_BIT,0,128};
     VkPipelineLayoutCreateInfo layout={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=1,.pSetLayouts=&rt->post_set_layout,.pushConstantRangeCount=1,.pPushConstantRanges=&push};
     if(vkCreatePipelineLayout(rt->device,&layout,NULL,&rt->interaction_layout)!=VK_SUCCESS)return 0;
     stages[0].module=load_module(rt,manager,"vk/interaction.vert.spv");
     stages[1].module=load_module(rt,manager,"vk/interaction.frag.spv");
     info.layout=rt->interaction_layout;
-    info.renderPass=rt->graph_pass;
+    info.renderPass=rt->scene_pass;
     depth.depthTestEnable=depth.depthWriteEnable=VK_TRUE;
     depth.depthCompareOp=rt->draw_count?VK_COMPARE_OP_LESS_OR_EQUAL:VK_COMPARE_OP_GREATER_OR_EQUAL;
     blend_attachment.blendEnable=VK_FALSE;
     int ok=stages[0].module && stages[1].module &&
         vkCreateGraphicsPipelines(rt->device,VK_NULL_HANDLE,1,&info,NULL,&rt->interaction_pipeline)==VK_SUCCESS;
     for(int i=0;i<2;i++)if(stages[i].module)vkDestroyShaderModule(rt->device,stages[i].module,NULL);
+    if(rt->terrain_pass && rt->draw_count && !rt->graph_count){
+        VkDescriptorSetLayout layouts[2]={rt->post_set_layout,rt->post_set_layout};
+        layout.setLayoutCount=2;
+        layout.pSetLayouts=layouts;
+        layout.pushConstantRangeCount=0;
+        stages[0].module=rt->post_vert;
+        stages[1].module=load_module(rt,manager,"vk/static_layer.frag.spv");
+        if(stages[1].module){
+            if(vkCreatePipelineLayout(rt->device,&layout,NULL,&rt->terrain_layout)==VK_SUCCESS){
+                info.layout=rt->terrain_layout;
+                if(vkCreateGraphicsPipelines(rt->device,VK_NULL_HANDLE,1,&info,NULL,&rt->terrain_pipeline)!=VK_SUCCESS)
+                    rt->cache_failed=1;
+            }
+            vkDestroyShaderModule(rt->device,stages[1].module,NULL);
+        }
+    }
     return ok;
 }
 
@@ -599,8 +665,15 @@ int vk_runtime_create(VkRuntime **out, VkPhysicalDevice gpu, VkDevice device, Vk
     VkDescriptorSetLayoutBinding post_binding = { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
     VkDescriptorSetLayoutCreateInfo post_layout_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &post_binding };
     if (vkCreateDescriptorSetLayout(device, &post_layout_info, NULL, &rt->post_set_layout) != VK_SUCCESS) return 0;
+    rt->tile_hdr=rates && !rt->direct;
+    if(rt->tile_hdr){
+        post_binding.descriptorType=VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        if(vkCreateDescriptorSetLayout(device,&post_layout_info,NULL,&rt->input_layout)!=VK_SUCCESS)return 0;
+    }
+    VkDescriptorSetLayout source_layout=rt->tile_hdr?rt->input_layout:rt->post_set_layout;
     VkPushConstantRange post_push = { .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .offset = 0, .size = 12 };
     VkPipelineLayoutCreateInfo post_pipe = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &rt->post_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &post_push };
+    post_pipe.pSetLayouts=&source_layout;
     if (vkCreatePipelineLayout(device, &post_pipe, NULL, &rt->post_layout) != VK_SUCCESS) return 0;
 
     VkDescriptorPoolSize pool_sizes[5] = {
@@ -614,10 +687,10 @@ int vk_runtime_create(VkRuntime **out, VkPhysicalDevice gpu, VkDevice device, Vk
     if (vkCreateDescriptorPool(device, &pool_ci, NULL, &rt->scene_pool) != VK_SUCCESS) return 0;
     VkDescriptorSetAllocateInfo set_ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = rt->scene_pool, .descriptorSetCount = 1, .pSetLayouts = &rt->scene_set_layout };
     if (vkAllocateDescriptorSets(device, &set_ai, &rt->scene_set) != VK_SUCCESS) return 0;
-    VkDescriptorPoolSize post_size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 };
-    VkDescriptorPoolCreateInfo post_pool = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 3, .poolSizeCount = 1, .pPoolSizes = &post_size };
+    VkDescriptorPoolSize post_size[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,7},{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,2}};
+    VkDescriptorPoolCreateInfo post_pool = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 7, .poolSizeCount = 2, .pPoolSizes = post_size };
     if (vkCreateDescriptorPool(device, &post_pool, NULL, &rt->post_pool) != VK_SUCCESS) return 0;
-    VkDescriptorSetLayout post_layouts[3] = { rt->post_set_layout, rt->post_set_layout, rt->post_set_layout };
+    VkDescriptorSetLayout post_layouts[3] = { source_layout, source_layout, rt->post_set_layout };
     VkDescriptorSetAllocateInfo post_ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = rt->post_pool, .descriptorSetCount = 3, .pSetLayouts = post_layouts };
     if (vkAllocateDescriptorSets(device, &post_ai, rt->post_set) != VK_SUCCESS) return 0;
 
@@ -651,25 +724,26 @@ int vk_runtime_create(VkRuntime **out, VkPhysicalDevice gpu, VkDevice device, Vk
         { .format = VK_FORMAT_R16G16B16A16_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { .format = VK_FORMAT_D32_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL },
     };
+    // Scene, graphs and UI share depth within one pass; post only samples color.
+    scene_attachments[1].storeOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
     if(rt->direct)scene_attachments[0].finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     VkAttachmentReference color_ref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
     VkAttachmentReference depth_ref = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
     VkSubpassDescription subpass = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &color_ref, .pDepthStencilAttachment = &depth_ref };
     VkRenderPassMultiviewCreateInfo mv = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO, .subpassCount = 1, .pViewMasks = &view_mask };
     VkRenderPassCreateInfo scene_rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .pNext = &mv, .attachmentCount = 2, .pAttachments = scene_attachments, .subpassCount = 1, .pSubpasses = &subpass };
-    if (rates ? !rate_pass(device,scene_attachments,1,&rt->scene_pass) : vkCreateRenderPass(device, &scene_rp, NULL, &rt->scene_pass) != VK_SUCCESS) return 0;
+    if (rates ? !rate_pass(device,scene_attachments,1,rt->tile_hdr?swap_format:VK_FORMAT_UNDEFINED,&rt->scene_pass) : vkCreateRenderPass(device, &scene_rp, NULL, &rt->scene_pass) != VK_SUCCESS) return 0;
+    LOG("tile HDR %d",rt->tile_hdr);
+    if(rates && !rt->direct){
+        scene_attachments[1].storeOp=VK_ATTACHMENT_STORE_OP_STORE;
+        scene_attachments[1].finalLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if(!rate_pass(device,scene_attachments,1,VK_FORMAT_UNDEFINED,&rt->terrain_pass))rt->cache_failed=1;
+    }
     VkAttachmentDescription post_attachment = { .format = swap_format, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
     VkAttachmentReference post_ref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
     VkSubpassDescription post_sub = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &post_ref };
     VkRenderPassCreateInfo post_rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &post_attachment, .subpassCount = 1, .pSubpasses = &post_sub };
-    if (vkCreateRenderPass(device, &post_rp, NULL, &rt->post_pass) != VK_SUCCESS) return 0;
-    VkAttachmentDescription graph_attachments[2] = {
-        { .format = VK_FORMAT_R16G16B16A16_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-        { .format = VK_FORMAT_D32_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL },
-    };
-    if(rt->direct)graph_attachments[0].initialLayout=graph_attachments[0].finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    VkRenderPassCreateInfo graph_rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 2, .pAttachments = graph_attachments, .subpassCount = 1, .pSubpasses = &subpass };
-    if (rates ? !rate_pass(device,graph_attachments,0,&rt->graph_pass) : vkCreateRenderPass(device, &graph_rp, NULL, &rt->graph_pass) != VK_SUCCESS) return 0;
+    if (!rt->tile_hdr && vkCreateRenderPass(device, &post_rp, NULL, &rt->post_pass) != VK_SUCCESS) return 0;
     VkDescriptorSetLayoutBinding graph_bindings[22];
     graph_bindings[0] = (VkDescriptorSetLayoutBinding){ .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT };
     graph_bindings[1] = (VkDescriptorSetLayoutBinding){ .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT };
@@ -702,14 +776,14 @@ static void destroy_eye(VkRuntime *rt, Eye *eye) {
     }
     for(int i=0;i<8;i++){
         if(eye->direct[i])vkDestroyFramebuffer(rt->device,eye->direct[i],NULL);
-        if(eye->directGraph[i])vkDestroyFramebuffer(rt->device,eye->directGraph[i],NULL);
     }
     if (eye->views) {
         for (uint32_t i = 0; i < eye->image_count; i++) if (eye->views[i]) vkDestroyImageView(rt->device, eye->views[i], NULL);
         free(eye->views);
     }
+    if(eye->terrain_fb)vkDestroyFramebuffer(rt->device,eye->terrain_fb,NULL);
+    for(int i=0;i<2;i++)drop_image(rt,&eye->terrain[i]);
     if (eye->scene_fb) vkDestroyFramebuffer(rt->device, eye->scene_fb, NULL);
-    if (eye->graph_fb) vkDestroyFramebuffer(rt->device, eye->graph_fb, NULL);
     drop_image(rt, &eye->color);
     drop_image(rt, &eye->depth); drop_image(rt,&eye->rate); drop_buffer(rt,&eye->tiles);
     memset(eye, 0, sizeof(*eye));
@@ -723,22 +797,27 @@ int vk_runtime_resize(VkRuntime *rt, int eye, uint32_t width, uint32_t height, u
     dst->image_count = image_count;
     dst->views = calloc(image_count, sizeof(VkImageView));
     dst->posts = calloc(image_count, sizeof(VkFramebuffer));
-    if (!rt->direct && !make_image(rt, width, height, 1, 1, 1, 0, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &dst->color)) return 0;
+    VkImageUsageFlags hdr_usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        (rt->tile_hdr ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT);
+    if (!rt->direct && !make_image(rt, width, height, 1, 1, 1, 0, VK_FORMAT_R16G16B16A16_SFLOAT, hdr_usage, VK_IMAGE_ASPECT_COLOR_BIT, &dst->color)) return 0;
     if (!make_image(rt, width, height, 1, 1, 1, 0, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &dst->depth)) return 0;
     if(rt->rates&&!rate_image(rt,dst))return 0;
-    VkImageView scene_views[3] = { dst->color.view, dst->depth.view,dst->rate.view };
+    VkImageView scene_views[4] = { dst->color.view, dst->depth.view,dst->rate.view };
     VkFramebufferCreateInfo scene_fb = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rt->scene_pass, .attachmentCount = rt->rates?3:2, .pAttachments = scene_views, .width = width, .height = height, .layers = 1 };
-    if (!rt->direct && vkCreateFramebuffer(rt->device, &scene_fb, NULL, &dst->scene_fb) != VK_SUCCESS) return 0;
-    VkFramebufferCreateInfo graph_fb = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rt->graph_pass, .attachmentCount = rt->rates?3:2, .pAttachments = scene_views, .width = width, .height = height, .layers = 1 };
-    if (!rt->direct && vkCreateFramebuffer(rt->device, &graph_fb, NULL, &dst->graph_fb) != VK_SUCCESS) return 0;
+    if (!rt->direct && !rt->tile_hdr && vkCreateFramebuffer(rt->device, &scene_fb, NULL, &dst->scene_fb) != VK_SUCCESS) return 0;
     for (uint32_t i = 0; i < image_count; i++) {
         VkImageViewCreateInfo view = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = images[i], .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = rt->swap_format, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
         if (vkCreateImageView(rt->device, &view, NULL, &dst->views[i]) != VK_SUCCESS) return 0;
         dst->images[i]=images[i];
+        if(rt->tile_hdr){
+            scene_views[3]=dst->views[i];
+            scene_fb.attachmentCount=4;
+            if(vkCreateFramebuffer(rt->device,&scene_fb,NULL,&dst->posts[i])!=VK_SUCCESS)return 0;
+            continue;
+        }
         if(rt->direct){
             scene_views[0]=dst->views[i];
-            if(vkCreateFramebuffer(rt->device,&scene_fb,NULL,&dst->direct[i])!=VK_SUCCESS ||
-               vkCreateFramebuffer(rt->device,&graph_fb,NULL,&dst->directGraph[i])!=VK_SUCCESS)return 0;
+            if(vkCreateFramebuffer(rt->device,&scene_fb,NULL,&dst->direct[i])!=VK_SUCCESS)return 0;
             continue;
         }
         VkFramebufferCreateInfo fb = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rt->post_pass, .attachmentCount = 1, .pAttachments = &dst->views[i], .width = width, .height = height, .layers = 1 };
@@ -747,6 +826,7 @@ int vk_runtime_resize(VkRuntime *rt, int eye, uint32_t width, uint32_t height, u
     if(rt->direct)return 1;
     VkDescriptorImageInfo info = { .sampler = rt->post_sampler, .imageView = dst->color.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt->post_set[eye], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &info };
+    if(rt->tile_hdr)write.descriptorType=VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
     vkUpdateDescriptorSets(rt->device, 1, &write, 0, NULL);
     return 1;
 }
@@ -1082,7 +1162,7 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
     }
     load_graphs(rt, manager, scene);
     rt->post_vert = load_module(rt, manager, "vk/post.vert.spv");
-    rt->post_frag = load_module(rt, manager, "vk/post.frag.spv");
+    rt->post_frag = load_module(rt, manager, rt->tile_hdr?"vk/post_tile.frag.spv":"vk/post.frag.spv");
     if (!rt->post_vert || !rt->post_frag || !create_post_pipeline(rt,manager)) { LOGE("post pipeline"); return 0; }
     rt->loaded = 1;
     LOG("vulkan scene %s draws %u/%u textures %u/%u night %d", scene, ready, rt->draw_count, uploaded, rt->texture_count, night);
@@ -1132,6 +1212,7 @@ static void fill_push(VkRuntime *rt, Draw *draw, Variant *variant, uint8_t *push
     }
 }
 
+static const uint8_t graph_width[12]={12,12,8,16,16,16,16,16,16,12,8,8};
 static int create_graph_pipeline_depth(VkRuntime *rt, GraphDraw *graph, int depth_write);
 
 static int create_graph_pipeline(VkRuntime *rt, GraphDraw *graph) {
@@ -1143,7 +1224,7 @@ static int create_graph_pipeline_depth(VkRuntime *rt, GraphDraw *graph, int dept
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = graph->vert, .pName = "main" },
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = graph->frag, .pName = "main" },
     };
-    VkVertexInputBindingDescription binding = { 0, 156, VK_VERTEX_INPUT_RATE_VERTEX };
+    VkVertexInputBindingDescription binding = { 0, 0, VK_VERTEX_INPUT_RATE_VERTEX };
     VkVertexInputAttributeDescription attrs[12] = {
         { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 },
         { 1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12 },
@@ -1158,7 +1239,14 @@ static int create_graph_pipeline_depth(VkRuntime *rt, GraphDraw *graph, int dept
         { 10, 0, VK_FORMAT_R32G32_SFLOAT, 140 },
         { 11, 0, VK_FORMAT_R32G32_SFLOAT, 148 },
     };
-    VkPipelineVertexInputStateCreateInfo vertex_input = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &binding, .vertexAttributeDescriptionCount = 12, .pVertexAttributeDescriptions = attrs };
+    uint32_t used=0;
+    for(int i=0;i<12;i++)if(graph->inputs & (1u<<i)){
+        attrs[used]=attrs[i];
+        attrs[used++].offset=binding.stride;
+        binding.stride+=graph_width[i];
+    }
+    graph->stride=binding.stride;
+    VkPipelineVertexInputStateCreateInfo vertex_input = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &binding, .vertexAttributeDescriptionCount = used, .pVertexAttributeDescriptions = attrs };
     VkPipelineInputAssemblyStateCreateInfo assembly = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
     VkPipelineViewportStateCreateInfo viewport = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
     VkPipelineRasterizationStateCreateInfo raster = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f };
@@ -1174,7 +1262,7 @@ static int create_graph_pipeline_depth(VkRuntime *rt, GraphDraw *graph, int dept
         .pVertexInputState = &vertex_input, .pInputAssemblyState = &assembly,
         .pViewportState = &viewport, .pRasterizationState = &raster,
         .pMultisampleState = &multisample, .pDepthStencilState = &depth, .pColorBlendState = &blend,
-        .pDynamicState = &dynamic, .layout = rt->graph_layout, .renderPass = rt->graph_pass,
+        .pDynamicState = &dynamic, .layout = rt->graph_layout, .renderPass = rt->scene_pass,
     };
     if(rt->direct)blend_attachment.colorWriteMask=7; // Preserve the immersion alpha from the clear.
     VkPipelineFragmentShadingRateStateCreateInfoKHR rate={VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR,info.pNext,{1,1},{VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR}};
@@ -1182,17 +1270,72 @@ static int create_graph_pipeline_depth(VkRuntime *rt, GraphDraw *graph, int dept
     return vkCreateGraphicsPipelines(rt->device, VK_NULL_HANDLE, 1, &info, NULL, &graph->pipeline) == VK_SUCCESS;
 }
 
+// Only the compiler's undisplaced position path admits object-space culling.
+// Unknown/missing sources must still render normally.
+static int fixed_graph(AAssetManager *manager,const char *scene,const char *name){
+    char path[192];
+    snprintf(path,sizeof(path),"vk/graphs/%s/%s/graph.vert",scene,name);
+    size_t size=0;
+    uint8_t *src=read_asset(manager,path,&size);
+    static const char tail[]="vec3 offset = vec3(0.0);\n    v_world = in_pos + offset;\n    gl_Position = frame.view_proj * vec4(v_world, 1.0);\n}";
+    while(size && (src[size-1]=='\n' || src[size-1]=='\r'))size--;
+    int fixed=size>=sizeof(tail)-1 && !memcmp(src+size-(sizeof(tail)-1),tail,sizeof(tail)-1);
+    free(src);
+    return fixed;
+}
+
+static int full_coverage(AAssetManager *manager,const char *scene,const char *name){
+    char path[192];
+    snprintf(path,sizeof(path),"vk/graphs/%s/%s/graph.frag",scene,name);
+    size_t size=0;
+    uint8_t *src=read_asset(manager,path,&size);
+    if(!src || !size){free(src);return 0;}
+    char *text=realloc(src,size+1);
+    if(!text){free(src);return 0;}
+    text[size]=0;
+    int ok=!strstr(text,"discard") && !strstr(text,"gl_FragDepth") &&
+        !strstr(text,"gl_SampleMask") && !strstr(text,"demote") && !strstr(text,"terminateInvocation");
+    free(text);
+    return ok;
+}
+
+static int graph_program(VkRuntime *rt,AAssetManager *manager,const char *scene,uint32_t index){
+    GraphDraw *g=&rt->graphs[index];
+    for(uint32_t j=0;j<index;j++){
+        GraphDraw *prev=&rt->graphs[j];
+        if(prev->pipeline && prev->opaque==g->opaque && !strcmp(prev->name,g->name)){
+            g->pipeline=prev->pipeline;
+            g->fixed_position=prev->fixed_position;
+            g->full_coverage=prev->full_coverage;
+            g->inputs=prev->inputs;
+            g->stride=prev->stride;
+            return 1;
+        }
+    }
+    char path[192];
+    snprintf(path,sizeof(path),"vk/graphs/%s/%s/graph.inputs",scene,g->name);
+    size_t bytes=0;
+    uint8_t *mask=read_asset(manager,path,&bytes);
+    // Older packs omit reflection data. Always keep position for bounds.
+    g->inputs=mask && bytes==2 && mask[1]<16 ? (mask[0]|(mask[1]<<8)|1) : 0xfff;
+    free(mask);
+    snprintf(path,sizeof(path),"vk/graphs/%s/%s/graph.vert.spv",scene,g->name);
+    g->vert=load_module(rt,manager,path);
+    snprintf(path,sizeof(path),"vk/graphs/%s/%s/graph.frag.spv",scene,g->name);
+    g->frag=load_module(rt,manager,path);
+    if(!g->vert || !g->frag || !create_graph_pipeline(rt,g))return 0;
+    g->owns_pipeline=1;
+    g->fixed_position=fixed_graph(manager,scene,g->name);
+    g->full_coverage=g->opaque && g->fixed_position && full_coverage(manager,scene,g->name);
+    return 1;
+}
+
 static int load_graphs(VkRuntime *rt, AAssetManager *manager, const char *scene) {
     VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     uint32_t ready = 0;
     for (uint32_t i = 0; i < rt->graph_count; i++) {
         GraphDraw *graph = &rt->graphs[i];
-        char path[192];
-        path[0] = 0; strcat(path, "vk/graphs/"); strcat(path, scene); strcat(path, "/"); strcat(path, graph->name); strcat(path, "/graph.vert.spv");
-        graph->vert = load_module(rt, manager, path);
-        path[0] = 0; strcat(path, "vk/graphs/"); strcat(path, scene); strcat(path, "/"); strcat(path, graph->name); strcat(path, "/graph.frag.spv");
-        graph->frag = load_module(rt, manager, path);
-        if (!graph->vert || !graph->frag || !create_graph_pipeline(rt, graph)) { LOGE("graph pipeline %s", graph->name); continue; }
+        if (!graph_program(rt,manager,scene,i)) { LOGE("graph pipeline %s", graph->name); continue; }
         size_t mesh_size = 0;
         uint8_t *mesh = read_asset(manager, graph->mesh, &mesh_size);
         if (!mesh || mesh_size < 8) { free(mesh); continue; }
@@ -1200,7 +1343,7 @@ static int load_graphs(VkRuntime *rt, AAssetManager *manager, const char *scene)
         memcpy(&vertices, mesh, 4);
         memcpy(&indices, mesh + 4, 4);
         if (mesh_size < 8 + (size_t)vertices * 32 + (size_t)indices * 2) { free(mesh); continue; }
-        if (!make_buffer(rt, (VkDeviceSize)vertices * 156, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host, &graph->vertex)) { free(mesh); continue; }
+        if (!make_buffer(rt, (VkDeviceSize)vertices * graph->stride, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host, &graph->vertex)) { free(mesh); continue; }
         if (!make_buffer(rt, (VkDeviceSize)indices * 2, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host, &graph->index)) { free(mesh); continue; }
         const uint8_t *positions = mesh + 8;
         const uint8_t *normals = positions + vertices * 12;
@@ -1218,29 +1361,28 @@ static int load_graphs(VkRuntime *rt, AAssetManager *manager, const char *scene)
         // The sampled KTX atlas starts at its top row. Auxiliary primvars
         // carry shader data and must remain in their original coordinates.
         const int rk_uv = strstr(graph->mesh, "/mesh/rk_") != NULL;
-        memset(graph->vertex.mapped, 0, (size_t)vertices * 156);
+        const uint8_t *streams[]={positions,normals,uv,uv1,uv2,uv3,uv4,uv5,uv6,color,emitter,atten};
         graph->center[0] = graph->center[1] = graph->center[2] = 0;
         for (uint32_t v = 0; v < vertices; v++) {
-            uint8_t *dst = (uint8_t *)graph->vertex.mapped + (size_t)v * 156;
-            memcpy(dst, positions + v * 12, 12);
-            memcpy(dst + 12, normals + v * 12, 12);
-            float st[2];
-            memcpy(st, uv + v * 8, sizeof(st));
-            if (rk_uv) st[1] = 1.0f - st[1];
-            memcpy(dst + 24, st, sizeof(st));
-            if (uv1) memcpy(dst + 32, uv1 + v * 16, 16);
-            if (uv2) memcpy(dst + 48, uv2 + v * 16, 16);
-            if (uv3) memcpy(dst + 64, uv3 + v * 16, 16);
-            if (uv4) memcpy(dst + 80, uv4 + v * 16, 16);
-            if (uv5) memcpy(dst + 96, uv5 + v * 16, 16);
-            if (uv6) memcpy(dst + 112, uv6 + v * 16, 16);
-            if (color) memcpy(dst + 128, color + v * 12, 12);
-            if (emitter) memcpy(dst + 140, emitter + v * 8, 8);
-            if (atten) memcpy(dst + 148, atten + v * 8, 8);
+            uint8_t *dst = (uint8_t *)graph->vertex.mapped + (size_t)v * graph->stride;
+            for(int k=0;k<12;k++)if(graph->inputs & (1u<<k)){
+                size_t width=graph_width[k];
+                if(streams[k])memcpy(dst,streams[k]+v*width,width);
+                else memset(dst,0,width);
+                if(k==2 && rk_uv){
+                    float t;
+                    memcpy(&t,dst+4,4);
+                    t=1.f-t;
+                    memcpy(dst+4,&t,4);
+                }
+                dst+=width;
+            }
             for (int axis = 0; axis < 3; axis++) {
                 float value;
                 memcpy(&value, positions + v * 12 + axis * 4, 4);
                 graph->center[axis] += value;
+                if(!v || value<graph->low[axis])graph->low[axis]=value;
+                if(!v || value>graph->high[axis])graph->high[axis]=value;
                 float extent = value < 0 ? -value : value;
                 if (extent + 8.0f > rt->far_plane) rt->far_plane = extent + 8.0f;
             }
@@ -1257,7 +1399,12 @@ static int load_graphs(VkRuntime *rt, AAssetManager *manager, const char *scene)
         if (!make_buffer(rt, 512, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host, &graph->frame)) continue;
         if (!make_buffer(rt, args_bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host, &graph->args_buf)) continue;
         memset(graph->args_buf.mapped, 0, graph->args_buf.size);
-        for (uint16_t u = 0; u < graph->uniform_count && u < 20; u++) memcpy((uint8_t *)graph->args_buf.mapped + u * 16, graph->args[u], 16);
+        // Day/night is fixed for this scene load, including its texture set.
+        for (uint16_t u = 0; u < graph->uniform_count && u < 20; u++){
+            if(!strcmp(graph->uniform_name[u],"timeOfDay") || !strcmp(graph->uniform_name[u],"timeOfDay_isNight"))
+                graph->args[u][0]=rt->night?1.f:0.f;
+            memcpy((uint8_t *)graph->args_buf.mapped + u * 16, graph->args[u], 16);
+        }
         VkDescriptorSetAllocateInfo set_ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = rt->graph_pool, .descriptorSetCount = 1, .pSetLayouts = &rt->graph_set_layout };
         if (vkAllocateDescriptorSets(rt->device, &set_ai, &graph->set) != VK_SUCCESS) continue;
         VkDescriptorBufferInfo frame_info = { graph->frame.buffer, 0, 96 };
@@ -1282,6 +1429,30 @@ static int load_graphs(VkRuntime *rt, AAssetManager *manager, const char *scene)
         graph->ready = 1;
         ready++;
     }
+    uint32_t programs=0,covered=0;
+    for(uint32_t i=0;i<rt->graph_count;i++){
+        GraphDraw *g=&rt->graphs[i];
+        programs+=g->owns_pipeline;
+        if(!g->ready || !g->full_coverage || rt->graph_count>320)continue;
+        // Opaque graphs use inclusive depth tests. Keep the LAST surface,
+        // even when two material permutations shade the same mesh differently.
+        for(uint32_t j=i+1;j<rt->graph_count;j++){
+            GraphDraw *b=&rt->graphs[j];
+            if(!b->ready || !b->full_coverage || b->inputs!=g->inputs ||
+               g->vertex.size!=b->vertex.size || g->index.size!=b->index.size ||
+               g->index_count!=b->index_count || memcmp(g->placement,b->placement,64) ||
+               memcmp(g->vertex.mapped,b->vertex.mapped,g->vertex.size) ||
+               memcmp(g->index.mapped,b->index.mapped,g->index.size))continue;
+            g->covered=1;
+            drop_buffer(rt,&g->vertex);
+            drop_buffer(rt,&g->index);
+            drop_buffer(rt,&g->frame);
+            drop_buffer(rt,&g->args_buf);
+            covered++;
+            break;
+        }
+    }
+    LOG("graph programs=%u covered=%u",programs,covered);
     LOG("vulkan graphs %u/%u far %.0f", ready, rt->graph_count, rt->far_plane);
     return 1;
 }
@@ -1317,17 +1488,76 @@ float vk_runtime_far(VkRuntime *rt) {
 }
 
 // Reject only when all eight corners lie outside the same side plane.
-static int outside(const Draw *d,const float *m){
-    if(!d->bounded)return 0;
+static int terrain_draw(VkRuntime *rt,Draw *d){
+    Variant *v=&rt->variants[d->variant];
+    return d->ready && d->bounded && !v->state && !strncmp(v->name,"ark_base_",9);
+}
+
+static int allocate_terrain(VkRuntime *rt){
+    unsigned count=0;
+    for(uint32_t i=0;i<rt->draw_count;i++)count+=terrain_draw(rt,&rt->draws[i]);
+    if(!count)return 0;
+    VkSamplerCreateInfo sampler={.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    if(vkCreateSampler(rt->device,&sampler,NULL,&rt->terrain_sampler)!=VK_SUCCESS)return 0;
+    VkDescriptorSetLayout layouts[4];
+    for(int i=0;i<4;i++)layouts[i]=rt->post_set_layout;
+    VkDescriptorSetAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool=rt->post_pool,.descriptorSetCount=4,.pSetLayouts=layouts};
+    if(vkAllocateDescriptorSets(rt->device,&ai,rt->terrain_sets)!=VK_SUCCESS)return 0;
+    for(int e=0;e<2;e++){
+        Eye *eye=&rt->eyes[e];
+        VkImageView views[3]={0,0,eye->rate.view};
+        for(int i=0;i<2;i++){
+            if(!make_image(rt,eye->width,eye->height,1,1,1,0,
+                i?VK_FORMAT_D32_SFLOAT:VK_FORMAT_R16G16B16A16_SFLOAT,
+                VK_IMAGE_USAGE_SAMPLED_BIT|(i?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+                i?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT,&eye->terrain[i]))return 0;
+            views[i]=eye->terrain[i].view;
+            VkDescriptorImageInfo image={rt->terrain_sampler,views[i],VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet write={.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=rt->terrain_sets[e*2+i],
+                .descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.descriptorCount=1,.pImageInfo=&image};
+            vkUpdateDescriptorSets(rt->device,1,&write,0,NULL);
+        }
+        VkFramebufferCreateInfo fb={.sType=VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,.renderPass=rt->terrain_pass,
+            .attachmentCount=3,.pAttachments=views,.width=eye->width,.height=eye->height,.layers=1};
+        if(vkCreateFramebuffer(rt->device,&fb,NULL,&eye->terrain_fb)!=VK_SUCCESS)return 0;
+    }
+    LOG("static layer ready: %u opaque draws",count);
+    return 1;
+}
+
+int vk_static_layer(VkRuntime *rt,int enable,int refresh){
+    rt->cache_mode=0;
+    if(!enable || !rt->terrain_pipeline || rt->cache_failed)return 0;
+    if(!rt->terrain_sampler && !allocate_terrain(rt)){
+        rt->cache_failed=1;
+        for(int e=0;e<2;e++){
+            Eye *eye=&rt->eyes[e];
+            if(eye->terrain_fb)vkDestroyFramebuffer(rt->device,eye->terrain_fb,NULL);
+            eye->terrain_fb=VK_NULL_HANDLE;
+            for(int i=0;i<2;i++)drop_image(rt,&eye->terrain[i]);
+        }
+        return 0;
+    }
+    if(!rt->eyes[0].terrain_fb || !rt->eyes[1].terrain_fb)return 0;
+    rt->cache_mode=refresh?1:2;
+    return 1;
+}
+
+static int outside_box(const float *low,const float *high,const float *m){
     for(int axis=0;axis<2;axis++)for(int sign=-1;sign<=1;sign+=2){
         float farthest=m[15]+sign*m[12+axis];
         for(int j=0;j<3;j++){
             float k=m[4*j+3]+sign*m[4*j+axis];
-            farthest+=k*(k>0?d->high[j]+2.f:d->low[j]-2.f);
+            farthest+=k*(k>0?high[j]+2.f:low[j]-2.f);
         }
         if(farthest<0)return 1;
     }
     return 0;
+}
+
+static int outside(const Draw *d,const float *m){
+    return d->bounded && outside_box(d->low,d->high,m);
 }
 
 int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D extent, const float *world_to_proj, const float *eye_pos, const float *head, float time, float time_of_day, float alpha, float gamma,const float *focus) {
@@ -1359,7 +1589,7 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
     }
     for (uint32_t i = 0; i < rt->graph_count; i++) {
         GraphDraw *graph = &rt->graphs[i];
-        if (!graph->ready) continue;
+        if (!graph->ready || graph->covered) continue;
         float *clip = (float *)((uint8_t *)graph->frame.mapped + 256 * eye);
         for (int col = 0; col < 4; col++) {
             const float *m = graph->placement + 4 * col;
@@ -1369,6 +1599,8 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
             // Graph-only passes use infinite reversed Z. Mixed passes share the legacy depth buffer.
             if (!rt->draw_count) clip[4 * col + 2] = 0.05f * m[3];
         }
+        graph->culled=graph->fixed_position && outside_box(graph->low,graph->high,clip);
+        if(graph->culled)continue;
         // Graph positions remain local. Invert the orthogonal scaled basis for the eye too.
         const float *p = graph->placement;
         for (int axis = 0; axis < 3; axis++) {
@@ -1380,29 +1612,23 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
         memcpy((uint8_t *)((uint8_t*)graph->frame.mapped+256*eye) + 76, &time, 4);
         float tod[4] = { time_of_day, time_of_day >= 0.5f ? 1.0f : 0.0f, 0, 0 };
         memcpy((uint8_t *)((uint8_t*)graph->frame.mapped+256*eye) + 80, tod, 16);
-        if (!eye) for (uint16_t u = 0; u < graph->uniform_count && u < 20; u++) {
-            if (!strcmp(graph->uniform_name[u], "timeOfDay") || !strcmp(graph->uniform_name[u], "timeOfDay_isNight")) {
-                float value = !strcmp(graph->uniform_name[u], "timeOfDay") ? time_of_day : (time_of_day >= 0.5f ? 1.0f : 0.0f);
-                memcpy((uint8_t *)graph->args_buf.mapped + u * 16, &value, 4);
-            }
-        }
     }
     if (!eye && vkResetCommandBuffer(rt->cmd, 0) != VK_SUCCESS) return 0;
     VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     if (!eye && vkBeginCommandBuffer(rt->cmd, &begin) != VK_SUCCESS) return 0;
     if(rt->rates)update_rate(rt,dst,focus);
-    VkClearValue clears[2];
+    VkClearValue clears[4]={0};
     clears[0].color = (VkClearColorValue){ .float32 = { 0.02f, 0.03f, 0.05f, alpha } };
     clears[1].depthStencil = (VkClearDepthStencilValue){ rt->draw_count ? 1.0f : 0.0f, 0 };
     VkRenderPassBeginInfo scene_begin = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rt->scene_pass, .framebuffer = rt->direct?dst->direct[image_index]:dst->scene_fb, .renderArea = { { 0, 0 }, { dst->width, dst->height } }, .clearValueCount = 2, .pClearValues = clears };
     VkOffset2D origin={(dst->width-extent.width)/2,(dst->height-extent.height)/2};
     scene_begin.renderArea=(VkRect2D){origin,extent};
-    vkCmdBeginRenderPass(rt->cmd, &scene_begin, VK_SUBPASS_CONTENTS_INLINE);
+    if(rt->tile_hdr){
+        scene_begin.framebuffer=dst->posts[image_index];
+        scene_begin.clearValueCount=4;
+    }
     VkViewport viewport = { origin.x, origin.y, (float)extent.width, (float)extent.height, 0, 1 };
     VkRect2D scissor = { origin, extent };
-    vkCmdSetViewport(rt->cmd, 0, 1, &viewport);
-    vkCmdSetScissor(rt->cmd, 0, 1, &scissor);
-    vkCmdBindDescriptorSets(rt->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rt->scene_layout, 1, 1, &rt->scene_set, 0, NULL);
     uint8_t push[256];
     VkDeviceSize zero = 0;
     uint32_t order[rt->draw_count + 1], count = 0;
@@ -1433,40 +1659,63 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
         }
         order[j] = i;
     }
-    VkPipeline bound=VK_NULL_HANDLE;
-    for (uint32_t i = 0; i < count; i++) {
+    for(int bake=rt->cache_mode==1;bake>=0;bake--){
+      VkRenderPassBeginInfo pass=scene_begin;
+      if(bake){
+          pass.renderPass=rt->terrain_pass;
+          pass.framebuffer=dst->terrain_fb;
+          pass.clearValueCount=2;
+      }
+      vkCmdBeginRenderPass(rt->cmd,&pass,VK_SUBPASS_CONTENTS_INLINE);
+      vkCmdSetViewport(rt->cmd,0,1,&viewport);
+      vkCmdSetScissor(rt->cmd,0,1,&scissor);
+      vkCmdBindDescriptorSets(rt->cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,rt->scene_layout,1,1,&rt->scene_set,0,NULL);
+      VkPipeline bound=VK_NULL_HANDLE;
+      int composed=0;
+      for (uint32_t i = 0; i < count; i++) {
         Draw *draw = &rt->draws[order[i]];
         Variant *variant = &rt->variants[draw->variant];
+        if(rt->cache_mode && terrain_draw(rt,draw)){
+            if(!bake){
+                if(!composed){
+                    vkCmdBindPipeline(rt->cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,rt->terrain_pipeline);
+                    vkCmdBindDescriptorSets(rt->cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,rt->terrain_layout,0,2,&rt->terrain_sets[2*eye],0,NULL);
+                    vkCmdDraw(rt->cmd,3,1,0,0);
+                    vkCmdBindDescriptorSets(rt->cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,rt->scene_layout,1,1,&rt->scene_set,0,NULL);
+                    bound=VK_NULL_HANDLE;
+                    composed=1;
+                }
+                continue;
+            }
+        }else if(bake)continue;
         fill_push(rt, draw, variant, push,eye);
-        if(bound!=variant->pipeline){bound=variant->pipeline;vkCmdBindPipeline(rt->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,bound);}
+        VkPipeline pipeline=bake && rt->tile_hdr?variant->bake_pipeline:variant->pipeline;
+        if(bound!=pipeline){bound=pipeline;vkCmdBindPipeline(rt->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,bound);}
         vkCmdPushConstants(rt->cmd, rt->scene_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, rt->push_bytes, push);
         vkCmdBindVertexBuffers(rt->cmd, 0, 1, &draw->vertex.buffer, &zero);
         vkCmdBindIndexBuffer(rt->cmd, draw->index.buffer, 0, VK_INDEX_TYPE_UINT16);
         vkCmdDrawIndexed(rt->cmd, draw->index_count, 1, 0, 0, 0);
+      }
+      if(bake){
+          vkCmdEndRenderPass(rt->cmd);
+          VkMemoryBarrier ready={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+              .srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              .dstAccessMask=VK_ACCESS_SHADER_READ_BIT};
+          vkCmdPipelineBarrier(rt->cmd,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,1,&ready,0,NULL,0,NULL);
+      }
     }
-    vkCmdEndRenderPass(rt->cmd);
     const Interaction *ui=&rt->interaction;
     int interactive=rt->atlas.image && ui->count;
     if (rt->graph_count || interactive) {
-        VkMemoryBarrier load = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT };
-        VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-        vkCmdPipelineBarrier(rt->cmd, stages, stages, 0, 1, &load, 0, NULL, 0, NULL);
-        VkRenderPassBeginInfo graph_begin = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rt->graph_pass, .framebuffer = rt->direct?dst->directGraph[image_index]:dst->graph_fb, .renderArea = { { 0, 0 }, { dst->width, dst->height } } };
-        graph_begin.renderArea = scissor;
-        vkCmdBeginRenderPass(rt->cmd, &graph_begin, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdSetViewport(rt->cmd, 0, 1, &viewport);
-        vkCmdSetScissor(rt->cmd, 0, 1, &scissor);
         // Both eyes use the same head center. Keep the original swap order for ties.
         uint32_t *order=rt->graph_order;
         if (!eye) {
             uint32_t ordered=0;
             float depth[320];
             for (uint32_t i=0;i<rt->graph_count && ordered<320;i++)
-                if (rt->graphs[i].ready && rt->graphs[i].opaque) order[ordered++]=i;
+                if (rt->graphs[i].ready && !rt->graphs[i].covered && rt->graphs[i].opaque) order[ordered++]=i;
             uint32_t first=ordered;
             for (uint32_t i=0;i<rt->graph_count && ordered<320;i++) {
                 GraphDraw *g=&rt->graphs[i];
@@ -1487,13 +1736,25 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
             }
             rt->ordered_graphs=ordered;
         }
+        VkPipeline active=VK_NULL_HANDLE;
+        uint32_t visible=0,binds=0;
         for (uint32_t i = 0; i < rt->ordered_graphs; i++) {
             GraphDraw *graph = &rt->graphs[order[i]];
-            vkCmdBindPipeline(rt->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, graph->pipeline);
+            if(graph->culled)continue;
+            visible++;
+            if(active!=graph->pipeline){
+                active=graph->pipeline;
+                vkCmdBindPipeline(rt->cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,active);
+                binds++;
+            }
             vkCmdBindDescriptorSets(rt->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rt->graph_layout, 0, 1, &graph->set, 1, &(uint32_t){256u*eye});
             vkCmdBindVertexBuffers(rt->cmd, 0, 1, &graph->vertex.buffer, &zero);
             vkCmdBindIndexBuffer(rt->cmd, graph->index.buffer, 0, VK_INDEX_TYPE_UINT16);
             vkCmdDrawIndexed(rt->cmd, graph->index_count, 1, 0, 0, 0);
+        }
+        if(!rt->logged_graphs && rt->graph_count){
+            LOG("graph eye=%d visible=%u/%u binds=%u",eye,visible,rt->ordered_graphs,binds);
+            if(eye)rt->logged_graphs=1;
         }
         if(interactive){
             vkCmdBindPipeline(rt->cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,rt->interaction_pipeline);
@@ -1507,12 +1768,14 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
             vkCmdPushConstants(rt->cmd,rt->interaction_layout,VK_SHADER_STAGE_VERTEX_BIT,0,128,shape);
             vkCmdDraw(rt->cmd,6,ui->count,0,0);
         }
-        vkCmdEndRenderPass(rt->cmd);
     }
     dst->rendered=dst->images[image_index];
+    if(rt->tile_hdr)vkCmdNextSubpass(rt->cmd,VK_SUBPASS_CONTENTS_INLINE);
+    else vkCmdEndRenderPass(rt->cmd);
     if(rt->direct){
         return !eye || (vkEndCommandBuffer(rt->cmd)==VK_SUCCESS && submit_wait(rt));
     }
+    if(!rt->tile_hdr){
     VkMemoryBarrier sample = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT };
     vkCmdPipelineBarrier(rt->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1522,6 +1785,7 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
     VkRenderPassBeginInfo post_begin = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rt->post_pass, .framebuffer = dst->posts[image_index], .renderArea = { { 0, 0 }, { dst->width, dst->height } }, .clearValueCount = 1, .pClearValues = &post_clear };
     post_begin.renderArea = scissor;
     vkCmdBeginRenderPass(rt->cmd, &post_begin, VK_SUBPASS_CONTENTS_INLINE);
+    }
     vkCmdSetViewport(rt->cmd, 0, 1, &viewport);
     vkCmdSetScissor(rt->cmd, 0, 1, &scissor);
     vkCmdBindPipeline(rt->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rt->post_pipeline);
@@ -1548,6 +1812,7 @@ void vk_runtime_destroy(VkRuntime *rt) {
         free(draw->constants);
     }
     for (uint32_t i = 0; i < rt->variant_count; i++) {
+        if (rt->variants[i].bake_pipeline) vkDestroyPipeline(rt->device, rt->variants[i].bake_pipeline, NULL);
         if (rt->variants[i].pipeline) vkDestroyPipeline(rt->device, rt->variants[i].pipeline, NULL);
         if (rt->variants[i].vert) vkDestroyShaderModule(rt->device, rt->variants[i].vert, NULL);
         if (rt->variants[i].frag) vkDestroyShaderModule(rt->device, rt->variants[i].frag, NULL);
@@ -1564,6 +1829,10 @@ void vk_runtime_destroy(VkRuntime *rt) {
     drop_buffer(rt, &rt->view);
     drop_buffer(rt, &rt->zeros);
     drop_buffer(rt, &rt->staging);
+    if(rt->terrain_pipeline)vkDestroyPipeline(rt->device,rt->terrain_pipeline,NULL);
+    if(rt->terrain_layout)vkDestroyPipelineLayout(rt->device,rt->terrain_layout,NULL);
+    if(rt->terrain_sampler)vkDestroySampler(rt->device,rt->terrain_sampler,NULL);
+    if(rt->terrain_pass)vkDestroyRenderPass(rt->device,rt->terrain_pass,NULL);
     if (rt->post_pipeline) vkDestroyPipeline(rt->device, rt->post_pipeline, NULL);
     if (rt->post_vert) vkDestroyShaderModule(rt->device, rt->post_vert, NULL);
     if (rt->post_frag) vkDestroyShaderModule(rt->device, rt->post_frag, NULL);
@@ -1573,12 +1842,11 @@ void vk_runtime_destroy(VkRuntime *rt) {
         drop_buffer(rt, &graph->index);
         drop_buffer(rt, &graph->frame);
         drop_buffer(rt, &graph->args_buf);
-        if (graph->pipeline) vkDestroyPipeline(rt->device, graph->pipeline, NULL);
+        if (graph->owns_pipeline) vkDestroyPipeline(rt->device, graph->pipeline, NULL);
         if (graph->vert) vkDestroyShaderModule(rt->device, graph->vert, NULL);
         if (graph->frag) vkDestroyShaderModule(rt->device, graph->frag, NULL);
     }
     if (rt->scene_pass) vkDestroyRenderPass(rt->device, rt->scene_pass, NULL);
-    if (rt->graph_pass) vkDestroyRenderPass(rt->device, rt->graph_pass, NULL);
     if (rt->post_pass) vkDestroyRenderPass(rt->device, rt->post_pass, NULL);
     for (unsigned i=1; i<16; ++i) if (rt->graph_samplers[i]) vkDestroySampler(rt->device,rt->graph_samplers[i],NULL);
     if (rt->sampler) vkDestroySampler(rt->device, rt->sampler, NULL);
@@ -1593,6 +1861,7 @@ void vk_runtime_destroy(VkRuntime *rt) {
     if (rt->post_layout) vkDestroyPipelineLayout(rt->device, rt->post_layout, NULL);
     if (rt->scene_set_layout) vkDestroyDescriptorSetLayout(rt->device, rt->scene_set_layout, NULL);
     if (rt->empty_layout) vkDestroyDescriptorSetLayout(rt->device, rt->empty_layout, NULL);
+    if (rt->input_layout) vkDestroyDescriptorSetLayout(rt->device, rt->input_layout, NULL);
     if (rt->post_set_layout) vkDestroyDescriptorSetLayout(rt->device, rt->post_set_layout, NULL);
     if (rt->fence) vkDestroyFence(rt->device, rt->fence, NULL);
     if (rt->pool) vkDestroyCommandPool(rt->device, rt->pool, NULL);

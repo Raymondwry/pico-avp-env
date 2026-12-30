@@ -15,6 +15,8 @@ python3 graph_compile.py
 python3 vk_pack.py
 glslangValidator -V post.vert -o assets/vk/post.vert.spv
 glslangValidator -V post.frag -o assets/vk/post.frag.spv
+glslangValidator -V -DTILE_HDR post.frag -o assets/vk/post_tile.frag.spv
+glslangValidator -V static_layer.frag -o assets/vk/static_layer.frag.spv
 javac --release 8 -classpath "$android" -d classes *.java
 d8 --lib "$android" --min-api 29 --output . classes/local/pico/horizon/*.class
 export ZIG_GLOBAL_CACHE_DIR=$PWD/cache

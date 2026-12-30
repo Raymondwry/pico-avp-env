@@ -190,6 +190,53 @@ def mesh_parts(path):
     return parts
 
 
+def hero_draw_mask(data, draws):
+    """Select the full-quality branch without collapsing instances within it."""
+    keep = [True] * len(draws)
+    if not all(name in data for name in (b'Hero_Compound', b'MVP_Day', b'MVP_Night')):
+        return keep
+    # Combined scenes serialize entities in preorder. The count immediately
+    # before each first child belongs to its parent, not to the child itself.
+    nodes = list(re.finditer(
+        rb'(.{8})(.{4})([ -~]{0,160})[\x00\x01].{4}IL\x8b0\xb6\x17D\x00\x00', data, re.S))
+    stack, branches, paths = [], [], set()
+    for i, node in enumerate(nodes):
+        if struct.unpack('<QI', node[1] + node[2]) != (i + 2, len(node[3])):
+            return keep
+        while stack and not stack[-1][1]:
+            stack.pop()
+        if stack:
+            stack[-1][1] -= 1
+        elif i:
+            return keep
+        end = nodes[i + 1].start() if i + 1 < len(nodes) else len(data)
+        children = struct.unpack_from('<I', data, end - 4)[0] if end < len(data) else 0
+        stack.append([node[3], children])
+        path = tuple(item[0] for item in stack)
+        paths.add(path)
+        for mesh in re.finditer(rb'Mesh_(\d+)\.compiledmesh', data[node.end():end]):
+            if path[:2] != (b'', b'Root') or len(path) < 3:
+                return keep
+            branches.append((int(mesh[1]), path[2]))
+    required = {(b'', b'Root', *p) for p in (
+        (b'Hero', b'Hero_Compound'), (b'MVP', b'MVP_Day'), (b'MVP', b'MVP_Night'), (b'Common',))}
+    if any(left for _, left in stack) or not required <= paths:
+        return keep
+    if not any(group == b'Hero' for _, group in branches):
+        return keep
+    # One mesh occurrence expands to consecutive parts. Never guess an
+    # occurrence from mesh ID alone: Hero and MVP can share the same mesh.
+    result = []
+    run = -1
+    for draw in draws:
+        if draw.get('part') == 0:
+            run += 1
+        if not 0 <= run < len(branches) or draw.get('mesh') != branches[run][0]:
+            return keep
+        result.append(branches[run][1] != b'MVP')
+    return result if run + 1 == len(branches) else keep
+
+
 def scene_runs(scene_bytes, assets):
     runs = []
     pending = []
@@ -245,6 +292,44 @@ def material_info(key, material):
     )
 
 
+def card_transforms(data):
+    # Inline RealityKit TRS immediately followed by a single material and mesh.
+    # A shared mesh cannot safely be baked with one instance's transform.
+    records = re.finditer(
+        rb'IL\x8b0\xb6\x17D\x00\x00(.{40})I\r\x8a\$\x00{5}\x01\x00\x00\x00'
+        rb'.{4}Material_\d+\.compiledmaterial.{4}Mesh_(\d+)\.compiledmesh', data, re.S)
+    result = {}
+    for record in records:
+        mesh = int(record[2])
+        if data.count(b'Mesh_' + record[2] + b'.compiledmesh') == 1:
+            result[mesh] = struct.unpack('<10f', record[1])
+    return result
+
+
+def place_card(part, trs):
+    if not trs or len(part['positions']) != 48 or len(part['indices']) != 12:
+        return part
+    sx, sy, sz, x, y, z, w, tx, ty, tz = trs
+    if trs == (1, 1, 1, 0, 0, 0, 1, 0, 0, 0):
+        return part
+    if abs(x*x+y*y+z*z+w*w-1) > 1e-4 or min(sx, sy, sz) <= 0:
+        return part
+
+    def rotate(a, b, c):
+        u, v, r = 2*(y*c-z*b), 2*(z*a-x*c), 2*(x*b-y*a)
+        return a+w*u+y*r-z*v, b+w*v+z*u-x*r, c+w*r+x*v-y*u
+
+    positions, normals = bytearray(), bytearray()
+    for a, b, c in struct.iter_unpack('<3f', part['positions']):
+        i, j, k = rotate(a*sx, b*sy, c*sz)
+        positions.extend(struct.pack('<3f', i+tx, j+ty, k+tz))
+    for a, b, c in struct.iter_unpack('<3f', part['normals']):
+        i, j, k = rotate(a/sx, b/sy, c/sz)
+        length = (i*i+j*j+k*k)**0.5 or 1
+        normals.extend(struct.pack('<3f', i/length, j/length, k/length))
+    return dict(part, positions=bytes(positions), normals=bytes(normals))
+
+
 def write_mesh(path, part):
     count = len(part['positions']) // 12
     extras = part.get('extras') or {}
@@ -293,6 +378,7 @@ def export_scene(key, folder):
     meshes = {}
     draws = []
     runs = scene_runs(scene_bytes, maps['assets'])
+    transforms = card_transforms(scene_bytes)
     mesh_ids = sorted({mesh for mesh, _ in runs} | {int(p.stem.split('_')[1]) for p in assets.glob('Mesh_*.compiledmesh')})
     for mid in mesh_ids:
         path = assets / f'Mesh_{mid}.compiledmesh'
@@ -302,7 +388,7 @@ def export_scene(key, folder):
         meshes[mid] = []
         for part_index, part in enumerate(parts):
             rel = f'mesh/{mid}_{part_index}.bin'
-            write_mesh(dest / rel, part)
+            write_mesh(dest / rel, place_card(part, transforms.get(mid)) if len(parts) == 1 else part)
             meshes[mid].append(dict(file=rel, name=part['name'], vertices=len(part['positions']) // 12, indices=len(part['indices']) // 2))
     bound = set()
     names = {}

@@ -46,7 +46,23 @@ def main():
     assert vk_pack.render_state('ark_base_transparent_singlesided_additive_blend') == 3
     assert vk_pack.render_state('ark_treeAnimated_transparent_singlesided_nodepthtest') == 5
     # Two shared shader pairs require both opaque and transparent pipelines.
-    assert draws == 148 and variants == 14 and textures == 35
+    assert draws == 147 and variants == 14 and textures == 35
+    from scene import hero_draw_mask, LIB, NAMES
+    for key, expected in {'Hippo': 147, 'Yak': 215, 'Mole': 172, 'Wolf': 50,
+                          'Lobster': 180, 'Moose': 109, 'Beluga': 405,
+                          'Jaguar': 263, 'Starfish': 3}.items():
+        root = LIB / NAMES[key] / 'RealityKit'
+        manifest = json.loads((root / 'assetMap.json').read_text())
+        source = (root / 'assets' / manifest['scenes'][0]['fileName']).read_bytes()
+        records = json.loads((vk_pack.SCENE / key / 'scene.json').read_text())['draws']
+        mask = hero_draw_mask(source, records)
+        assert sum(mask) == expected == read_header(key)[3], key
+        assert all(hero_draw_mask(source, [dict(records[0], mesh=-1), *records[1:]])), key
+        assert all(hero_draw_mask(source.replace(b'Hero_Compound', b'Unknown_Group'), records))
+        if key == 'Hippo':
+            assert mask[:2] == [True, False]  # Hero flare, then MVP flare.
+        if key == 'Yak':
+            assert not mask[0] and mask[-1]  # MVP is serialized first here.
     base = vk_pack.family_textures('ark_base')
     sky = vk_pack.family_textures('ark_skydomeAnimated')
     assert (16, 0, 'emissive_textureLayer1') in base
@@ -97,6 +113,14 @@ def main():
     assert ibis[0].count(dock + struct.pack('<f', 0)) == ibis[0].count(dock)
     yak = read_header('Yak')[0]
     gains = json.loads((ROOT / 'night_exposure.json').read_text())
+    from sky_exposure import composite_gain
+    for key in ('Hippo', 'Mole'):
+        draws = json.loads((ROOT / 'assets/scene' / key / 'scene.json').read_text())['draws']
+        sky = next(d for d in draws if d.get('family') == 'ark_skydomeAnimated')
+        expected = vk_pack.median(v for k, v in gains.items() if k.startswith(key + '/'))
+        assert composite_gain(key, sky, gains) == expected
+        assert composite_gain(key, sky, {}) is None
+        assert composite_gain(key, dict(sky, textures={}), gains) is None
     gain = vk_pack.median(v for k,v in gains.items() if k.startswith('Yak/'))
     gain *= json.loads((ROOT / 'display_gain.json').read_text()).get('Yak', 1.)
     for draw in json.loads((ROOT / 'assets/scene/Yak/scene.json').read_text())['draws']:

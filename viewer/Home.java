@@ -53,10 +53,12 @@ public class Home extends Activity{
  TextView t=label(text,16,0xffe1eaff);t.setGravity(Gravity.CENTER);t.setFocusable(true);
  t.setTypeface(Typeface.create("sans-serif-medium",0));
  StateListDrawable bg=new StateListDrawable();
+ bg.addState(new int[]{android.R.attr.state_hovered},shape(0xffc4c7ca,20));
+ bg.addState(new int[]{android.R.attr.state_focused},shape(0xffc4c7ca,20));
  bg.addState(new int[]{android.R.attr.state_selected},shape(0xffffdfac,20));
- bg.addState(new int[]{},states(shape(Color.TRANSPARENT,20),outline(0xff364e60,0xffffdfac,20)));
+ bg.addState(new int[]{},shape(Color.TRANSPARENT,20));
  t.setBackground(bg);
- t.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_selected},{}},new int[]{0xff241d14,0xffd8e3ec}));
+ t.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_hovered},{android.R.attr.state_focused},{android.R.attr.state_selected},{}},new int[]{0xff241d14,0xff241d14,0xff241d14,0xffd8e3ec}));
  raise(t,outline(0x33ffe4b5,0xffffe4b5,20));
  return t;}
  void raise(View v,Drawable hoverOverlay){
@@ -72,9 +74,56 @@ public class Home extends Activity{
  void link(View v,String path,boolean terrain,Drawable hoverOverlay){
  raise(v,hoverOverlay);
  v.setOnClickListener(a->select.accept(path));}
+ static final class ModeButton extends Button {
+ Drawable normal;
+ public ModeButton(Context context){
+ super(context);
+ setDefaultFocusHighlightEnabled(false);
+ setElevation(0);
+ setTranslationZ(0);
+ setOutlineAmbientShadowColor(Color.TRANSPARENT);
+ setOutlineSpotShadowColor(Color.TRANSPARENT);
+ setStateListAnimator(null);}
+ @Override public boolean dispatchHoverEvent(MotionEvent event){
+ if(getContext().getSystemService(android.view.accessibility.AccessibilityManager.class).isTouchExplorationEnabled())
+ return super.dispatchHoverEvent(event);
+ if(!isEnabled())return false;
+ if(event.getActionMasked()==MotionEvent.ACTION_HOVER_EXIT){
+ if(normal!=null){setBackground(normal);normal=null;}
+ }else if(normal==null && getBackground()!=null){
+ normal=getBackground();
+ GradientDrawable active=new GradientDrawable();
+ active.setColor("白天".contentEquals(getText())?0xffc4c7ca:0xff526475);
+ active.setCornerRadius(11*getResources().getDisplayMetrics().density);
+ setBackground(active);}
+ return true;}
+ }
+ static final class GazeClip extends ViewOutlineProvider {
+ final float radius;
+ GazeClip(float radius){this.radius=radius;}
+ @Override public void getOutline(View view,Outline outline){
+ outline.setRoundRect(0,0,view.getWidth(),view.getHeight(),radius);}
+ }
  void hoverFx(View a,boolean on,Drawable hoverOverlay){
- a.animate().scaleX(on?1.06f:1f).scaleY(on?1.06f:1f).translationZ(on?dp(10):0).setDuration(120).start();
- if(hoverOverlay!=null)a.setForeground(on?hoverOverlay:null);}
+ if(a instanceof ModeButton){a.invalidate();return;}
+ Drawable background=a.getBackground();
+ if(!(a.getOutlineProvider() instanceof GazeClip)){
+ Drawable current=background==null?null:background.getCurrent();
+ float radius=current instanceof GradientDrawable?((GradientDrawable)current).getCornerRadius():0;
+ if(radius<=0 && hoverOverlay instanceof GradientDrawable)radius=((GradientDrawable)hoverOverlay).getCornerRadius();
+ if(radius>0)a.setOutlineProvider(new GazeClip(radius));
+ a.setClipToOutline(true);}
+ boolean tab=a instanceof TextView && !(a instanceof Button) && !(a.getParent() instanceof GridView);
+ if(tab){
+ float scale=on?1.1f:1f;
+ a.animate().scaleX(scale).scaleY(scale).setDuration(120).start();
+ return;}
+ // Tint existing pixels only. No foreground, raised shadow or enlarged card bounds.
+ ColorFilter tint=on?new PorterDuffColorFilter(0x66b8bcc0,PorterDuff.Mode.SRC_ATOP):null;
+ if(a instanceof FrameLayout && ((FrameLayout)a).getChildAt(0) instanceof ImageView){
+ ImageView image=(ImageView)((FrameLayout)a).getChildAt(0);
+ image.setColorFilter(tint);
+ }else if(background!=null)background.mutate().setColorFilter(tint);}
  void launchApp(ResolveInfo app){
  ActivityInfo info=app.activityInfo;
  try{
@@ -118,6 +167,7 @@ public class Home extends Activity{
  tile.setBackground(states(outline(0xff1c2c39,0x16ffffff,18),outline(0xff314655,0xffffdfac,18)));
  raise(tile,outline(0x22ffe4b5,0xffffe4b5,18));}
  ResolveInfo app=getItem(i);
+ tile.setOnClickListener(view->launchApp(app));
  tile.setText(app.loadLabel(pm));
  Drawable icon=app.loadIcon(pm);
  if(icon!=null)icon.setBounds(0,0,dp(56),dp(56));
@@ -177,7 +227,7 @@ public class Home extends Activity{
  catch(IOException e){android.util.Log.w("Horizon","Scene variants: "+scene,e);}
  for(int j=0;j<(hasNight?2:1);j++){
  boolean daytime=j==0;
- Button t=new Button(this);t.setText(daytime?"白天":"夜间");t.setTextSize(14);t.setTextColor(daytime?0xff241d14:0xffe1eaff);
+ Button t=new ModeButton(this);t.setText(daytime?"白天":"夜间");t.setTextSize(14);t.setTextColor(daytime?0xff241d14:0xffe1eaff);
  t.setAllCaps(false);t.setStateListAnimator(null);t.setPadding(0,0,0,0);t.setMinHeight(0);t.setMinWidth(0);
  t.setGravity(Gravity.CENTER);t.setSingleLine();t.setContentDescription(titles[i]+" "+chinese[i]+" "+(daytime?"白天":"夜间"));
  t.setBackground(states(shape(daytime?0xffffdfac:0xff314655,11),outline(daytime?0xfffff0d4:0xff4c6b82,0xffffe4b5,11)));

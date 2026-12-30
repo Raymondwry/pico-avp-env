@@ -329,10 +329,17 @@ def screen_params(config, night):
 
 
 def pack_scene(key, exposures=None):
+    from sky_exposure import composite_gain
     material_index = json.loads((VARIANTS / 'index.json').read_text())['index']
     folder = SCENE / key
     scene = json.loads((folder / 'scene.json').read_text())
     draws = [draw for draw in scene.get('draws') or [] if draw.get('variant')]
+    if draws:
+        from scene import hero_draw_mask, LIB, NAMES
+        source = LIB / NAMES[key] / 'RealityKit'
+        manifest = json.loads((source / 'assetMap.json').read_text())
+        data = (source / 'assets' / manifest['scenes'][0]['fileName']).read_bytes()
+        draws = [draw for draw, keep in zip(draws, hero_draw_mask(data, draws)) if keep]
     # An unscaled environment cubemap shares a horizon with the terrain.
     # Applying display exposure only to ADR layers creates a visible seam.
     if any(draw.get('family') == 'ark_waterPlane' for draw in draws) and any(
@@ -348,6 +355,7 @@ def pack_scene(key, exposures=None):
     if exposures and display != 1.:
         exposures = {name: value * display for name, value in exposures.items()
                      if name.startswith(key + '/')}
+    sky_pattern = 'skydome_textureLayer{}_static'
     gains = [v for name, v in (exposures or {}).items() if name.startswith(key + '/')]
     scene_gain = median(gains) if gains else 1.0
     def layer_gain(textures, pattern, fallback):
@@ -355,8 +363,7 @@ def pack_scene(key, exposures=None):
         ids = [re.fullmatch(r'Texture_(\d+)\.compiledtexture', name) for name in pair]
         return (exposures or {}).get(f'{key}/{ids[0][1]}/{ids[1][1]}', fallback) if all(ids) else 1.0
 
-    sky_pattern = 'skydome_textureLayer{}_static'
-    sky_gain = next((layer_gain(d['textures'], sky_pattern, 1.0) for d in draws
+    sky_gain = next((composite_gain(key, d, exposures or {}) or layer_gain(d['textures'], sky_pattern, 1.0) for d in draws
                      if d.get('family', '').startswith('ark_skydome')
                      and sky_pattern.format(2) in (d.get('textures') or {})), 1.0)
     textures = scene.get('textures') or {}
@@ -384,6 +391,9 @@ def pack_scene(key, exposures=None):
         pattern = sky_pattern if family.startswith('ark_skydome') else 'emissive_textureLayer{}'
         fallback = scene_gain if draw.get('flags', {}).get('EnableADRSupport') == 'true' else 1.0
         exposure = layer_gain(textures_by_name, pattern, fallback)
+        # The night shader scales the complete sky, including the static layer.
+        if composite_gain(key, draw, exposures or {}) is not None:
+            exposure = 1.0
         screen_only = (draw.get('flags', {}).get('isEnabled_sv') == 'true'
                        and all(draw['flags'].get(f'emissive_layer{i}IsEnabled') == 'false' for i in (1, 2))
                        and 'illumination_sv' not in textures_by_name)

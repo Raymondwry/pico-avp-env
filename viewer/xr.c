@@ -391,10 +391,20 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
     __android_log_print(4,"Horizon","eye gaze binding=%d",tracked);
     const float eye_height = streq(scene, "Starfish") ? 0.0f : 1.55f;
     float immersion = 1;
+    XrCompositionLayerProjectionView cached[2]={0};
+    XrTime rendered_at=0;
+    int background=0,reused=0;
+    float cached_immersion=0;
+    XrView anchor[2]={0};
+    XrTime anchor_time=0;
+    int stable=0,hits=0,bakes=0,disable_cache=0;
+    float baseline=0;
     long started = 0;
     float scale = 1.f;
     double workload = 0;
     int samples=0; float pressure=0;
+    XrTime last_gaze=0;
+    float last_dir[3]={0};
     XrCompositionLayerSettingsFB layerSettings = { XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB, 0, XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB | XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB };
     while (!(*e)->GetBooleanField(e, obj, stop)) {
         XrEventDataBuffer event = { XR_TYPE_EVENT_DATA_BUFFER };
@@ -402,6 +412,13 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
             if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
                 XrSessionState state = ((XrEventDataSessionStateChanged *)&event)->state;
                 focused=state==XR_SESSION_STATE_FOCUSED;
+                background=state==XR_SESSION_STATE_VISIBLE;
+                anchor_time=0;
+                stable=0;
+                baseline=0;
+                hits=bakes=samples=reused=0;
+                workload=0;
+                rendered_at=0;
                 if(!focused) wrist.pinch_ready=0;
                 __android_log_print(4, "Horizon", "state %d", state);
                 (*e)->SetBooleanField(e, obj, (*e)->GetFieldID(e, cls, "focusedXR", "Z"), state == XR_SESSION_STATE_FOCUSED);
@@ -416,11 +433,13 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
         CHECK(xrWaitFrame(sess, 0, &frame));
         CHECK(xrBeginFrame(sess, 0));
         XrCompositionLayerProjectionView pv[2] = {0};
+        int fresh=0;
         XrCompositionLayerProjection layer = { XR_TYPE_COMPOSITION_LAYER_PROJECTION, hasLayerSettings ? &layerSettings : 0, 0, space, 2, pv };
         int mixed = (*e)->GetBooleanField(e, obj, mixed_field);
         if (pass.layerHandle || alpha) layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
         const XrCompositionLayerBaseHeader *layers[2] = { (void *)&pass, (void *)&layer };
         XrFrameEndInfo fe = { XR_TYPE_FRAME_END_INFO, 0, frame.predictedDisplayTime, alpha ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 0, layers + (!pass.layerHandle) };
+        if (!frame.shouldRender)rendered_at=anchor_time=0;
         if (frame.shouldRender) {
             XrViewLocateInfo li = { XR_TYPE_VIEW_LOCATE_INFO, 0, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, frame.predictedDisplayTime, space };
             XrViewState vs = { XR_TYPE_VIEW_STATE };
@@ -434,11 +453,18 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
                 float time = (float)(frame.predictedDisplayTime - started) * 1e-9f;
                 float time_of_day = night ? 1.0f : 0.0f;
                 const XrVector3f left = v[0].pose.position, right = v[1].pose.position;
-                const float head[3] = { (left.x + right.x) * .5f, (left.y + right.y) * .5f + eye_height,
+                float head[3] = { (left.x + right.x) * .5f, (left.y + right.y) * .5f + eye_height,
                                         (left.z + right.z) * .5f };
                 Interaction ui={0};
                 float dir[3];
                 int valid=focused&&tracked&&gaze_frame(&gaze,sess,space,frame.predictedDisplayTime,dir);
+                if(valid){
+                    last_gaze=frame.predictedDisplayTime;
+                    memcpy(last_dir,dir,sizeof(last_dir));
+                }
+                // Bridge short blinks only for shading, never for button activation.
+                if(!focused)last_gaze=0;
+                int held=!valid && last_gaze && frame.predictedDisplayTime-last_gaze<100000000;
                 if(focused && wrist.tracker[0] && wrist.tracker[1]){
                     if(!atlas){
                         atlas=(*e)->GetObjectField(e,obj,pixels);
@@ -453,6 +479,59 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
                 }
                 vk_interaction(runtime,&ui);
                 if(valid!=gaze.valid){gaze.valid=valid;__android_log_print(4,"Horizon","eye gaze active=%d",valid);}
+                // Resubmit the last released images with their ORIGINAL poses for reprojection.
+                XrTime age=frame.predictedDisplayTime-rendered_at;
+                int reuse=background && rendered_at && age>0 && age<40000000 &&
+                    immersion==goal && immersion==cached_immersion && !ui.count &&
+                    (vs.viewStateFlags&XR_VIEW_STATE_POSITION_VALID_BIT);
+                for(int i=0;reuse && i<2;i++){
+                    XrVector3f a=v[i].pose.position,b=cached[i].pose.position;
+                    float x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;
+                    XrQuaternionf q=v[i].pose.orientation,r=cached[i].pose.orientation;
+                    // At most 2 mm translation and ~0.5 degrees rotation.
+                    reuse=x*x+y*y+z*z<.000004f &&
+                        fabsf(q.x*r.x+q.y*r.y+q.z*r.z+q.w*r.w)>.9999905f &&
+                        !memcmp(&v[i].fov,&cached[i].fov,sizeof(XrFovf));
+                }
+                if(reuse){
+                    if(stable<12)stable++;
+                    memcpy(pv,cached,sizeof(pv));
+                    fe.layerCount=pass.layerHandle?2:1;
+                    rendered_at=0; // Never skip two consecutive environment draws.
+                    reused++;
+                    goto submit_layers;
+                }
+                // Keep both layers in one pose. OpenXR receives the actual render
+                // pose, not the newer tracking pose, so it can correct rotation.
+                int eligible=background && !ui.count && immersion==goal &&
+                    (vs.viewStateFlags&XR_VIEW_STATE_POSITION_VALID_BIT) && !disable_cache;
+                int match=eligible && anchor_time && frame.predictedDisplayTime>anchor_time &&
+                    frame.predictedDisplayTime-anchor_time<200000000;
+                for(int i=0;match && i<2;i++){
+                    XrVector3f a=v[i].pose.position,b=anchor[i].pose.position;
+                    XrQuaternionf q=v[i].pose.orientation,r=anchor[i].pose.orientation;
+                    float x=a.x-b.x,y=a.y-b.y,z=a.z-b.z;
+                    match=x*x+y*y+z*z<.000004f &&
+                        fabsf(q.x*r.x+q.y*r.y+q.z*r.z+q.w*r.w)>.9999905f &&
+                        !memcmp(&v[i].fov,&anchor[i].fov,sizeof(XrFovf));
+                }
+                if(!eligible || rendered_at || (anchor_time && !match && frame.predictedDisplayTime-anchor_time<200000000))
+                    stable=0;
+                if(vk_static_layer(runtime,eligible && baseline>0 && stable>=6,!match)){
+                    if(match){
+                        memcpy(v,anchor,sizeof(anchor));
+                        XrVector3f a=v[0].pose.position,b=v[1].pose.position;
+                        head[0]=(a.x+b.x)*.5f;
+                        head[1]=(a.y+b.y)*.5f+eye_height;
+                        head[2]=(a.z+b.z)*.5f;
+                        hits++;
+                    }else{
+                        memcpy(anchor,v,sizeof(anchor));
+                        anchor_time=frame.predictedDisplayTime;
+                        bakes++;
+                    }
+                }else anchor_time=0;
+                rendered_at=0;
                 struct timespec before, after;
                 clock_gettime(CLOCK_MONOTONIC, &before);
                 for (int i = 0; i < 2; i++) {
@@ -468,7 +547,8 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
                     projection(proj, v[i].fov.angleLeft, v[i].fov.angleRight, v[i].fov.angleDown, v[i].fov.angleUp, vk_runtime_far(runtime));
                     mul(world_to_proj, proj, view_m);
                     float uv[3]={.5f,.5f,pressure};
-                    if(valid)gaze_uv(world_to_proj,dir,uv);
+                    if(!valid)uv[2]=held?-1.f:-1.f-pressure;
+                    if(valid || held)gaze_uv(world_to_proj,valid?dir:last_dir,uv);
                     VkExtent2D extent = { width[i] * scale, height[i] * scale };
                     int drawn = vk_runtime_draw(runtime, i, index, extent, world_to_proj, eye, head, time, time_of_day, immersion, gamma,uv);
 
@@ -488,7 +568,11 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
                     workload += ns / frame.predictedDisplayPeriod;
                     if (++samples == 24) {
                         float load = workload / samples;
-                        __android_log_print(4, "Horizon", "stereo load %.2f scale %.2f", load, scale);
+                        if(background && !hits && !bakes && reused>=12)baseline=load;
+                        if(background && baseline>0 && hits+bakes>=12 && load>baseline*1.05f)disable_cache=1;
+                        __android_log_print(4, "Horizon", "stereo load %.2f scale %.2f reused=%d/24 draws static=%d refresh=%d off=%d", load, scale,reused,hits,bakes,disable_cache);
+                        hits=bakes=0;
+                        reused=0;
                         // Preserve native resolution. Adapt the peripheral shading budget only.
                         if(load>1.04f)pressure=fminf(1.f,pressure+.25f);
                         else if(load<.80f)pressure=fmaxf(0.f,pressure-.10f);
@@ -497,11 +581,19 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
                     }
                 }
                 fe.layerCount = pass.layerHandle ? 2 : 1;
+                fresh=background && !ui.count && immersion==goal &&
+                    (vs.viewStateFlags&XR_VIEW_STATE_POSITION_VALID_BIT);
             }
         }
+submit_layers:;
         XrResult er = xrEndFrame(sess, &fe);
         if (er == XR_ERROR_LAYER_INVALID && hasLayerSettings) { hasLayerSettings = 0; continue; }
         CHECK(er);
+        if(fresh && er==XR_SUCCESS){
+            memcpy(cached,pv,sizeof(cached));
+            cached_immersion=immersion;
+            rendered_at=frame.predictedDisplayTime;
+        }else rendered_at=0;
         if (!submitted && fe.layerCount && er == XR_SUCCESS) {
             submitted = 1;
             __android_log_print(4, "Horizon", "first stereo frame submitted alpha=%d immersion=%.2f", alpha, immersion);

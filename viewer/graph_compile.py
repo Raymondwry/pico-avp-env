@@ -653,16 +653,50 @@ void main() {{
     return vert, frag, compiler.textures, compiler.uniforms, sorted(compiler.cube_samplers), compiler.kinds, opaque, compiler.address
 
 
+def input_locations(binary):
+    """Reflect the surviving scalar/vector inputs of our generated GLSL."""
+    words = struct.unpack(f'<{len(binary) // 4}I', binary)
+    locations, inputs = {}, set()
+    index = 5
+    while index < len(words):
+        length, opcode = divmod(words[index], 65536)
+        if not length or index + length > len(words):
+            raise ValueError('Invalid SPIR-V instruction')
+        if opcode == 71 and words[index + 2] == 30:  # OpDecorate Location
+            locations[words[index + 1]] = words[index + 3]
+        if opcode == 59 and words[index + 3] == 1:  # OpVariable Input
+            inputs.add(words[index + 2])
+        index += length
+    return {locations[i] for i in inputs if i in locations}
+
+
+def compile_stages(dest, vert, frag):
+    def compile_stage(stage, source):
+        path = dest / ('graph.' + stage)
+        path.write_text(source)
+        output = path.with_suffix(path.suffix + '.spv')
+        subprocess.run(['glslangValidator', '-V', '-Os', str(path), '-o', str(output)],
+                       check=True, capture_output=True, text=True)
+        return input_locations(output.read_bytes())
+
+    used = compile_stage('frag', frag)
+    # Unconsumed outputs can still be read locally by other nodes. Keep
+    # them as private variables and let the compiler remove dead chains.
+    vert = re.sub(r'layout\(location = (\d+)\) out ',
+                  lambda m: m[0] if int(m[1]) in used else '', vert)
+    inputs = compile_stage('vert', vert)
+    if not inputs <= set(range(12)):
+        raise ValueError(f'Unexpected graph vertex layout: {inputs}')
+    (dest / 'graph.inputs').write_bytes(struct.pack('<H', sum(1 << i for i in inputs)))
+
+
 def compile_one(path, dest):
     graph = load_graph(path)
     exposures = json.loads((ROOT / 'night_exposure.json').read_text())
     gains = [v for k, v in exposures.items() if k.split('/')[0] == dest.parent.name]
     vert, frag, textures, uniforms, cubes, kinds, opaque, address = emit_sources(graph, median(gains) if gains else 1.0)
     dest.mkdir(parents=True, exist_ok=True)
-    (dest / 'graph.vert').write_text(vert)
-    (dest / 'graph.frag').write_text(frag)
-    subprocess.run(['glslangValidator', '-V', str(dest / 'graph.vert'), '-o', str(dest / 'graph.vert.spv')], check=True, capture_output=True, text=True)
-    subprocess.run(['glslangValidator', '-V', str(dest / 'graph.frag'), '-o', str(dest / 'graph.frag.spv')], check=True, capture_output=True, text=True)
+    compile_stages(dest, vert, frag)
     meta = {
         'textures': textures,
         'cubes': cubes,

@@ -9,6 +9,7 @@ int vk_runtime_resize(VkRuntime *rt, int eye, uint32_t width, uint32_t height, u
 int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scene, int night);
 int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D extent, const float *world_to_proj, const float *eye_pos, const float *head, float time, float time_of_day, float alpha, float gamma,const float *focus);
 float vk_runtime_far(VkRuntime *rt);
+int vk_static_layer(VkRuntime *rt, int enable, int refresh);
 typedef struct {
     float position[2][4], right[4], up[4];
     uint32_t count;

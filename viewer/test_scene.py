@@ -7,6 +7,23 @@ NAMES = json.loads((ROOT.parent / 'export' / 'names.json').read_text())
 LIGHTS = {'Bat', 'Finch', 'Sparrow', 'Swan', 'Wren'}
 
 
+def check_card_transform():
+    from scene import card_transforms, mesh_parts, place_card
+    assets = ROOT.parent / 'export' / 'Library' / NAMES['Yak'] / 'RealityKit'
+    manifest = json.loads((assets / 'assetMap.json').read_text())
+    data = (assets / 'assets' / manifest['scenes'][0]['fileName']).read_bytes()
+    part, = mesh_parts(assets / 'assets' / 'Mesh_74.compiledmesh')
+    placed = place_card(part, card_transforms(data)[74])
+    # RealityKit's world matrix applied to the first local corner (-5, 0, -5).
+    corner = struct.unpack_from('<3f', placed['positions'])
+    assert all(abs(a-b) < .01 for a,b in zip(corner, (-14619.99, 8023.64, 2979.47)))
+    assert placed['uv'] == part['uv'] and placed['indices'] == part['indices']
+    assert 74 not in card_transforms(data + b'Mesh_74.compiledmesh')
+
+
+check_card_transform()
+
+
 def mesh_ok(path):
     data = path.read_bytes()
     vertices, indices = struct.unpack_from('<II', data)

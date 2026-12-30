@@ -1,6 +1,6 @@
 // Gaze-driven screen-space foveation. Only the scene passes use the rate attachment.
-static int rate_pass(VkDevice device, VkAttachmentDescription *src, uint32_t mask, VkRenderPass *pass) {
-    VkAttachmentDescription2 a[3]={0};
+static int rate_pass(VkDevice device, VkAttachmentDescription *src, uint32_t mask, VkFormat output, VkRenderPass *pass) {
+    VkAttachmentDescription2 a[4]={0};
     for(int i=0;i<2;i++) a[i]=(VkAttachmentDescription2){
         .sType=VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,.format=src[i].format,.samples=src[i].samples,
         .loadOp=src[i].loadOp,.storeOp=src[i].storeOp,.stencilLoadOp=src[i].stencilLoadOp,
@@ -17,6 +17,30 @@ static int rate_pass(VkDevice device, VkAttachmentDescription *src, uint32_t mas
     VkSubpassDescription2 sub={.sType=VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,.pNext=&rate,.viewMask=mask,
         .pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS,.colorAttachmentCount=1,.pColorAttachments=refs,.pDepthStencilAttachment=&refs[1]};
     VkRenderPassCreateInfo2 rp={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,.attachmentCount=3,.pAttachments=a,.subpassCount=1,.pSubpasses=&sub};
+    if(output==VK_FORMAT_UNDEFINED)return vkCreateRenderPass2(device,&rp,NULL,pass)==VK_SUCCESS;
+
+    // Tile-local HDR input, followed by full-rate tone mapping into OpenXR.
+    a[3]=a[0];
+    a[3].format=output;
+    a[3].initialLayout=a[3].finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    a[0].storeOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    VkAttachmentReference2 input=refs[0],swap=refs[0];
+    input.layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    swap.attachment=3;
+    VkSubpassDescription2 stages[2]={sub,{
+        .sType=VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,.viewMask=mask,
+        .pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .inputAttachmentCount=1,.pInputAttachments=&input,
+        .colorAttachmentCount=1,.pColorAttachments=&swap}};
+    VkSubpassDependency2 dep={.sType=VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
+        .srcSubpass=0,.dstSubpass=1,.dependencyFlags=VK_DEPENDENCY_BY_REGION_BIT|VK_DEPENDENCY_VIEW_LOCAL_BIT,
+        .srcStageMask=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,.srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstStageMask=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,.dstAccessMask=VK_ACCESS_INPUT_ATTACHMENT_READ_BIT};
+    rp.attachmentCount=4;
+    rp.subpassCount=2;
+    rp.pSubpasses=stages;
+    rp.dependencyCount=1;
+    rp.pDependencies=&dep;
     return vkCreateRenderPass2(device,&rp,NULL,pass)==VK_SUCCESS;
 }
 
@@ -30,14 +54,24 @@ static int rate_image(VkRuntime *rt, Eye *eye){
 // Eye-local coherent transfer buffers are reused after the stereo fence completes.
 static void update_rate(VkRuntime *rt,Eye *eye,const float *focus){
     uint32_t w=eye->rate.width,h=eye->rate.height;
-    int x0=(int)(focus[0]*w),y0=(int)(focus[1]*h),tier=(int)(focus[2]*4+.5f);
+    int fallback=focus[2]<0;
+    float pressure=fallback?-1.f-focus[2]:focus[2];
+    int level=(int)(pressure*4+.5f);
+    int x0=(int)(focus[0]*w),y0=(int)(focus[1]*h),tier=level+5*fallback;
     int initial=eye->tier<0;
-    if(eye->tier==tier&&abs(x0-eye->focusX)<2&&abs(y0-eye->focusY)<2)return;
+    if(eye->tier==tier&&x0==eye->focusX&&y0==eye->focusY)return;
     eye->focusX=x0;eye->focusY=y0;eye->tier=tier;
-    float f=.19f-.0175f*tier,mid=.40f-.033f*tier;
-    for(uint32_t y=0;y<h;y++)for(uint32_t x=0;x<w;x++){
-        float u=(x+.5f)/w-focus[0],v=(y+.5f)/h-focus[1],r=u*u+v*v;
-        ((uint8_t*)eye->tiles.mapped)[y*w+x]=r<f*f?0:r<mid*mid?5:10;
+    // Never shrink the tracked 1x1 core under load. Widen it on tracking loss.
+    float f=fallback?.19f-.0175f*level:.12f;
+    float mid=fallback?.40f-.033f*level:.36f-.025f*level;
+    for(uint32_t y=0;y<h;y++){
+        float v=(y+.5f)/h-focus[1];
+        uint8_t *row=(uint8_t*)eye->tiles.mapped+y*w;
+        if(v*v>=mid*mid){memset(row,10,w);continue;}
+        for(uint32_t x=0;x<w;x++){
+            float u=(x+.5f)/w-focus[0],r=u*u+v*v;
+            row[x]=r<f*f?0:r<mid*mid?5:10;
+        }
     }
     VkImageLayout read=VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
     VkAccessFlags access=VK_ACCESS_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR;
