@@ -150,6 +150,10 @@ static void wrist_frame(Wrist *w, XrSpace space, XrTime time, XrPosef head,float
     }
     if(target>=0){
         ui->right[3]=(float)(target+1);
+        float *center=ui->position[target];
+        float dx=head.position.x-center[0],dy=head.position.y-center[1],dz=head.position.z-center[2];
+        float len=sqrtf(dx*dx+dy*dy+dz*dz);
+        if(len>1e-4f){center[0]+=dx/len*.018f;center[1]+=dy/len*.018f;center[2]+=dz/len*.018f;}
         if(pinch){
             w->pinch_ready=0;
             (*env)->CallVoidMethod(env,obj,tap,ui->position[target][3]>0?JNI_TRUE:JNI_FALSE);

@@ -57,9 +57,10 @@ public class Home extends Activity{
  bg.addState(new int[]{},states(shape(Color.TRANSPARENT,20),outline(0xff364e60,0xffffdfac,20)));
  t.setBackground(bg);
  t.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_selected},{}},new int[]{0xff241d14,0xffd8e3ec}));
+ raise(t,outline(0x33ffe4b5,0xffffe4b5,20));
  return t;}
- void link(View v,String path,boolean terrain,Drawable hoverOverlay){
- v.setFocusable(true);v.setClickable(true);
+ void raise(View v,Drawable hoverOverlay){
+ v.setFocusable(true);v.setClickable(true);v.setClipToOutline(true);v.setDefaultFocusHighlightEnabled(false);
  final boolean[] active={false};
  View.OnHoverListener hover=(a,e)->{
  int act=e.getActionMasked();
@@ -67,10 +68,12 @@ public class Home extends Activity{
  else if(act==MotionEvent.ACTION_HOVER_EXIT){active[0]=false;a.setHovered(false);hoverFx(a,false,hoverOverlay);}
  return true;};
  v.setOnHoverListener(hover);
- v.setOnFocusChangeListener((a,focused)->{active[0]=focused;hoverFx(a,focused,hoverOverlay);});
+ v.setOnFocusChangeListener((a,focused)->{active[0]=focused;hoverFx(a,focused,hoverOverlay);});}
+ void link(View v,String path,boolean terrain,Drawable hoverOverlay){
+ raise(v,hoverOverlay);
  v.setOnClickListener(a->select.accept(path));}
  void hoverFx(View a,boolean on,Drawable hoverOverlay){
- a.animate().scaleX(on?1.04f:1f).scaleY(on?1.04f:1f).translationZ(on?dp(6):0).setDuration(120).start();
+ a.animate().scaleX(on?1.06f:1f).scaleY(on?1.06f:1f).translationZ(on?dp(10):0).setDuration(120).start();
  if(hoverOverlay!=null)a.setForeground(on?hoverOverlay:null);}
  void launchApp(ResolveInfo app){
  ActivityInfo info=app.activityInfo;
@@ -112,7 +115,8 @@ public class Home extends Activity{
  tile.setEllipsize(android.text.TextUtils.TruncateAt.END);
  tile.setTypeface(Typeface.create("sans-serif-medium",0));
  tile.setPadding(dp(8),dp(16),dp(8),dp(16));tile.setCompoundDrawablePadding(dp(10));
- tile.setBackground(states(outline(0xff1c2c39,0x16ffffff,18),outline(0xff314655,0xffffdfac,18)));}
+ tile.setBackground(states(outline(0xff1c2c39,0x16ffffff,18),outline(0xff314655,0xffffdfac,18)));
+ raise(tile,outline(0x22ffe4b5,0xffffe4b5,18));}
  ResolveInfo app=getItem(i);
  tile.setText(app.loadLabel(pm));
  Drawable icon=app.loadIcon(pm);
@@ -187,12 +191,15 @@ public class Home extends Activity{
  LinearLayout.LayoutParams pad=new LinearLayout.LayoutParams(0,-1,1);
  pad.setMargins(dp(gap),dp(gap),dp(gap),dp(gap));row.addView(new Space(this),pad);
  }
- FrameLayout browser=new FrameLayout(this);
+ FrameLayout browser=new FrameLayout(this);browser.setClipChildren(false);browser.setClipToPadding(false);
  GridView grid=new GridView(this);grid.setNumColumns(6);
- grid.setSelector(outline(0x18ffe4b5,0xffffdfac,18));grid.setDrawSelectorOnTop(true);
+ grid.setSelector(new ColorDrawable(Color.TRANSPARENT));grid.setDrawSelectorOnTop(false);
+ grid.setClipChildren(false);grid.setClipToPadding(false);
  grid.setOnHoverListener((view,event)->{
  int index=event.getActionMasked()==MotionEvent.ACTION_HOVER_EXIT?-1:grid.pointToPosition((int)event.getX(),(int)event.getY());
- for(int i=0;i<grid.getChildCount();i++)grid.getChildAt(i).setHovered(index==grid.getFirstVisiblePosition()+i);
+ for(int i=0;i<grid.getChildCount();i++){
+ View child=grid.getChildAt(i);boolean on=index==grid.getFirstVisiblePosition()+i;
+ child.setHovered(on);hoverFx(child,on,outline(0x22ffe4b5,0xffffe4b5,18));}
  return false;});
  grid.setHorizontalSpacing(dp(12));grid.setVerticalSpacing(dp(12));grid.setPadding(dp(6),dp(6),dp(6),dp(6));
  TextView message=label("正在读取应用…",16,0xffc8d8e2);message.setGravity(Gravity.CENTER);
