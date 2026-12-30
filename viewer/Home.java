@@ -127,7 +127,7 @@ public class Home extends Activity{
  int width=getResources().getConfiguration().screenWidthDp;
  int height=getResources().getConfiguration().screenHeightDp;
  int landscape=Math.max(width,height);
- int cols=6;
+ int cols=4;
  int gap=landscape<900?4:6;
  LinearLayout col=stack(false);col.setPadding(dp(gap*2),dp(6),dp(gap*2),dp(8));
  col.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,new int[]{0xff192c3a,0xff0c151e}));
@@ -153,18 +153,21 @@ public class Home extends Activity{
  String scene=names[i];String day="maps/"+scene+(scene.equals("Starfish")?"/Day.ktx":"/Sky.ktx"),night="maps/"+scene+"/Night.ktx";
  LinearLayout card=stack(false);card.setBackground(shape(0xff20303c,16));
  LinearLayout.LayoutParams box=new LinearLayout.LayoutParams(0,-1,1);box.setMargins(dp(gap),dp(gap),dp(gap),dp(gap));row.addView(card,box);
- LinearLayout preview=stack(false);preview.setBackground(shape(0xff20303c,16));preview.setClipToOutline(true);preview.setContentDescription(titles[i]+" "+chinese[i]+" 白天");
+ FrameLayout preview=new FrameLayout(this);preview.setBackground(shape(0xff20303c,16));preview.setClipToOutline(true);preview.setContentDescription(titles[i]+" "+chinese[i]+" 白天");
  ImageView tile=new ImageView(this);tile.setScaleType(ImageView.ScaleType.CENTER_CROP);tile.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
  try(InputStream in=getAssets().open("ui/"+scene+".jpg")){tile.setImageBitmap(BitmapFactory.decodeStream(in));}catch(IOException error){android.util.Log.w("Horizon","thumbnail",error);}
- preview.addView(tile,new LinearLayout.LayoutParams(-1,0,1));
+ preview.addView(tile,-1,-1);
+ LinearLayout caption=stack(false);caption.setGravity(Gravity.BOTTOM);
+ caption.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,new int[]{0x0008121c,0x4408121c,0xee08121c}));
+ preview.addView(caption,-1,-1);
  TextView name=label(titles[i],16,-1);name.setSingleLine();name.setAutoSizeTextTypeUniformWithConfiguration(11,16,1,2);
- name.setTypeface(Typeface.create("sans-serif-medium",0));name.setPadding(dp(8),dp(3),dp(8),0);name.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);preview.addView(name,-1,dp(24));
- TextView subtitle=label(chinese[i],13,0xffbed2de);
+ name.setTypeface(Typeface.create("sans-serif-medium",0));name.setPadding(dp(8),dp(3),dp(8),0);name.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);caption.addView(name,-1,dp(24));
+ TextView subtitle=label(chinese[i],13,0xffdeedf7);
  subtitle.setPadding(dp(8),0,dp(8),dp(3));subtitle.setSingleLine();subtitle.setAutoSizeTextTypeUniformWithConfiguration(10,13,1,2);
  subtitle.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
- preview.addView(subtitle,-1,dp(22));
+ caption.addView(subtitle,-1,dp(22));
  card.addView(preview,new LinearLayout.LayoutParams(-1,0,1));link(preview,day,true,outline(0x22ffe4b5,0xffffe4b5,16));
- LinearLayout buttons=stack(true);buttons.setPadding(dp(4),dp(2),dp(4),dp(8));
+ LinearLayout buttons=stack(true);buttons.setPadding(dp(4),dp(5),dp(4),dp(5));
  boolean hasNight=false;
  try{hasNight=java.util.Arrays.asList(getAssets().list("maps/"+scene)).contains("Night.ktx");}
  catch(IOException e){android.util.Log.w("Horizon","Scene variants: "+scene,e);}
@@ -175,13 +178,17 @@ public class Home extends Activity{
  t.setGravity(Gravity.CENTER);t.setSingleLine();t.setContentDescription(titles[i]+" "+chinese[i]+" "+(daytime?"白天":"夜间"));
  t.setBackground(states(shape(daytime?0xffffdfac:0xff314655,11),outline(daytime?0xfffff0d4:0xff4c6b82,0xffffe4b5,11)));
  t.setClipToOutline(true);
- LinearLayout.LayoutParams btn=new LinearLayout.LayoutParams(0,dp(44),1);btn.setMargins(dp(4),0,dp(4),0);buttons.addView(t,btn);
+ LinearLayout.LayoutParams btn=new LinearLayout.LayoutParams(0,dp(40),1);btn.setMargins(dp(4),0,dp(4),0);buttons.addView(t,btn);
  link(t,daytime?day:night,true,null);
  }
  card.addView(buttons,-1,-2);
  }
+ for(int i=names.length;i%cols!=0;i++){
+ LinearLayout.LayoutParams pad=new LinearLayout.LayoutParams(0,-1,1);
+ pad.setMargins(dp(gap),dp(gap),dp(gap),dp(gap));row.addView(new Space(this),pad);
+ }
  FrameLayout browser=new FrameLayout(this);
- GridView grid=new GridView(this);grid.setNumColumns(cols);
+ GridView grid=new GridView(this);grid.setNumColumns(6);
  grid.setSelector(outline(0x18ffe4b5,0xffffdfac,18));grid.setDrawSelectorOnTop(true);
  grid.setOnHoverListener((view,event)->{
  int index=event.getActionMasked()==MotionEvent.ACTION_HOVER_EXIT?-1:grid.pointToPosition((int)event.getX(),(int)event.getY());

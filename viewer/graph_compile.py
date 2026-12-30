@@ -69,6 +69,7 @@ class Compiler:
         self.textures = []
         self.uniforms = []
         self.samplers = {}
+        self.address = {}
         self.kinds = {}
         self.cube_samplers = set()
         self.view_channels = set()
@@ -119,12 +120,20 @@ class Compiler:
         kind = self.texture_kind(op)
         file_src = self.incoming.get(node, {}).get(port)
         if file_src and file_src['attachment'] == 'Arguments':
-            self.argument(file_src['name'], 'asset')
-            return self.bind_texture(file_src['name'], kind), kind
-        raw = self.constant_raw(node, port)
-        if isinstance(raw, str) and raw.isdigit():
-            return self.bind_texture('resource_' + raw, kind), kind
-        return 'tex0', kind
+            name = file_src['name']
+        else:
+            raw = self.constant_raw(node, port)
+            if not isinstance(raw, str) or not raw.isdigit():
+                return 'tex0', kind
+            name = 'resource_' + raw
+        modes = tuple(self.constant_raw(node, a+'_wrap_mode') or 'repeat' for a in 'uv')
+        if kind == 'cube':
+            modes = ('repeat', 'repeat')
+        # One texture can be sampled at several boundaries in the same graph.
+        if name in self.address and self.address[name] != modes:
+            name += '__wrap_' + '_'.join(modes)
+        self.address[name] = modes
+        return self.bind_texture(name, kind), kind
 
     def temp(self, expr, width):
         name = f't{self.temps}'
@@ -460,6 +469,10 @@ class Compiler:
                 coord = f'vec3({self.cast(uv, uw, 2)}, {self.cast(layer, lw, 1)})'
             else:
                 coord = self.cast(uv, uw, 2)
+                # World XZ ice atlases use the opposite row origin to mesh UVs.
+                # Keep the normal, roughness and illumination footprints aligned.
+                if re.fullmatch(r'tex_ice[A-Z]\w*Map', sampler):
+                    coord = f'({coord} * vec2(1., -1.) + vec2(0., 1.))'
             lod_src = self.incoming.get(node, {}).get('lod')
             if lod_src or 'LOD' in op:
                 lod, lw = self.input_value(node, 'lod', '0.0', 1)
@@ -637,14 +650,14 @@ void main() {{
     opaque = opacity_raw in (None, 1, 1.0, '1', '1.0') and 'opacity' not in compiler.incoming.get(surface, {})
     if 'opacity' in compiler.incoming.get(surface, {}):
         opaque = opacity_raw in (1, 1.0, '1', '1.0')
-    return vert, frag, compiler.textures, compiler.uniforms, sorted(compiler.cube_samplers), compiler.kinds, opaque
+    return vert, frag, compiler.textures, compiler.uniforms, sorted(compiler.cube_samplers), compiler.kinds, opaque, compiler.address
 
 
 def compile_one(path, dest):
     graph = load_graph(path)
     exposures = json.loads((ROOT / 'night_exposure.json').read_text())
     gains = [v for k, v in exposures.items() if k.split('/')[0] == dest.parent.name]
-    vert, frag, textures, uniforms, cubes, kinds, opaque = emit_sources(graph, median(gains) if gains else 1.0)
+    vert, frag, textures, uniforms, cubes, kinds, opaque, address = emit_sources(graph, median(gains) if gains else 1.0)
     dest.mkdir(parents=True, exist_ok=True)
     (dest / 'graph.vert').write_text(vert)
     (dest / 'graph.frag').write_text(frag)
@@ -654,6 +667,7 @@ def compile_one(path, dest):
         'textures': textures,
         'cubes': cubes,
         'kinds': kinds,
+        'address': address,
         'opaque': opaque,
         'uniforms': [{'key': key, 'width': width, 'name': name} for key, width, name in uniforms],
     }

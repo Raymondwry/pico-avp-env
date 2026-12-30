@@ -123,14 +123,39 @@ def mesh_parts(path):
         extras = {}
         end = data.find(b'indexTriangles', start + 1)
         part_data = data[start:end if end >= 0 else len(data)]
-        for key, width in ((b'vertexUV1', 8), (b'primvars:uv2', 8), (b'vertexTangent', 12), (b'vertexColor', 16)):
+        for key, width in ((b'vertexUV1', 8), (b'primvars:uv2', 8), (b'primvars:uv3', 8), (b'vertexTangent', 12), (b'vertexColor', 16)):
             try:
                 raw = block(part_data, 0, key, modern)
             except (ValueError, struct.error):
                 raw = b''
             if raw and len(raw) == count * width:
-                name = 'vertexUV1' if key == b'primvars:uv2' else key.decode()
+                name = {b'primvars:uv2':'vertexUV1', b'primvars:uv3':'vertexUV2'}.get(key,key.decode())
                 extras.setdefault(name, raw)
+        # Legacy assets store a length-prefixed UV stream under an alias.
+        # The primvars entry itself can be a short string naming that stream.
+        for channel in range(1, 5):
+            name = f'vertexUV{channel}'
+            if name in extras:
+                continue
+            semantic = f'primvars:uv{channel+1}'.encode()
+            aliases = [name.encode(), semantic]
+            try:
+                alias = block(part_data, 0, semantic, modern)
+                if re.fullmatch(rb'[a-zA-Z_][a-zA-Z_0-9]{0,63}', alias):
+                    aliases.append(alias)
+            except (ValueError, IndexError, struct.error):
+                pass
+            for alias in aliases:
+                try:
+                    start_at = 0 if modern else part_data.find(struct.pack('<I',len(alias))+alias)+4
+                    if not modern and start_at == 3:
+                        continue
+                    raw = block(part_data, start_at, alias, modern)
+                except (ValueError, IndexError, struct.error):
+                    continue
+                if len(raw) == count * 8:
+                    extras[name] = raw
+                    break
         if normals and len(normals) != count * 12:
             normals = b''
         if len(uv) != count * 8:

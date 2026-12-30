@@ -74,7 +74,7 @@ typedef struct {
     PFN_xrDestroyHandTrackerEXT destroy;
     XrHandJointLocationEXT joints[2][XR_HAND_JOINT_COUNT_EXT];
     int live[2];
-    int armed, pinch_ready;
+    int pinch_ready;
 } Wrist;
 
 static void wrist_init(Wrist *w, XrInstance inst, XrSession sess) {
@@ -116,7 +116,7 @@ static void wrist_frame(Wrist *w, XrSpace space, XrTime time, XrPosef head,float
             pinch=1;
         }
     }
-    if(!live[0]&&!live[1]){w->armed=0;return;}
+    if(!live[0]&&!live[1])return;
     XrQuaternionf r=head.orientation;
     float m[16];
     quat_view(m,r.x,r.y,r.z,r.w,0,0,0);
@@ -129,8 +129,6 @@ static void wrist_frame(Wrist *w, XrSpace space, XrTime time, XrPosef head,float
         ui->up[k]=m[k*4+1]*height;
     }
     for(int i=0;i<2;i++){
-        int armed=w->armed&(1<<i);
-        w->armed&=~(1<<i);
         if(!live[i])continue;
         XrHandJointLocationEXT joint=joints[i][XR_HAND_JOINT_WRIST_EXT];
         if(!(joint.locationFlags&XR_SPACE_LOCATION_POSITION_VALID_BIT))continue;
@@ -149,23 +147,11 @@ static void wrist_frame(Wrist *w, XrSpace space, XrTime time, XrPosef head,float
                 closest=error;target=(int)ui->count-1;
             }
         }
-        if(!live[1-i])continue;
-        XrHandJointLocationEXT tip=joints[1-i][XR_HAND_JOINT_INDEX_TIP_EXT];
-        if(!(tip.locationFlags&XR_SPACE_LOCATION_POSITION_VALID_BIT))continue;
-        float x=tip.pose.position.x-p.x,y=tip.pose.position.y-p.y,z=tip.pose.position.z-p.z;
-        float u=.5f+(m[0]*x+m[4]*y+m[8]*z)/width;
-        float v=.5f-(m[1]*x+m[5]*y+m[9]*z)/height;
-        float depth=m[2]*x+m[6]*y+m[10]*z;
-        if(armed || depth>.045f || x*x+y*y+z*z>.01f)w->armed|=1<<i;
-        if(!(w->armed&(1<<i))||fabsf(depth)>.025f||u<0||u>=1||v<0||v>=1)continue;
-        w->armed=0;
-        (*env)->CallVoidMethod(env,obj,tap,i?JNI_TRUE:JNI_FALSE);
-        return;
     }
     if(target>=0){
         ui->right[3]=(float)(target+1);
         if(pinch){
-            w->armed=w->pinch_ready=0;
+            w->pinch_ready=0;
             (*env)->CallVoidMethod(env,obj,tap,ui->position[target][3]>0?JNI_TRUE:JNI_FALSE);
         }
     }
@@ -380,7 +366,7 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
         for (int i = 0; i < count; i++) if (modes[i] == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND) alpha = 1;
     (*e)->SetBooleanField(e, obj, mixed_field, pass.layerHandle || alpha);
     for (int i = 0; i < 2; i++) {
-        XrSwapchainCreateInfo si = { XR_TYPE_SWAPCHAIN_CREATE_INFO, 0, 0, XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | ((capture && fmt==VK_FORMAT_B8G8R8A8_SRGB)?XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT:0), fmt, 1, width[i], height[i], 1, 1, 1 };
+        XrSwapchainCreateInfo si = { XR_TYPE_SWAPCHAIN_CREATE_INFO, 0, 0, XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | ((capture)?XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT:0), fmt, 1, width[i], height[i], 1, 1, 1 };
         CHECK(xrCreateSwapchain(sess, &si, &swap[i]));
         for (int j = 0; j < 8; j++) imgs[i][j].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR;
         CHECK(xrEnumerateSwapchainImages(swap[i], 0, &count, 0));
@@ -412,7 +398,7 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
             if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
                 XrSessionState state = ((XrEventDataSessionStateChanged *)&event)->state;
                 focused=state==XR_SESSION_STATE_FOCUSED;
-                if(!focused) wrist.armed=wrist.pinch_ready=0;
+                if(!focused) wrist.pinch_ready=0;
                 __android_log_print(4, "Horizon", "state %d", state);
                 (*e)->SetBooleanField(e, obj, (*e)->GetFieldID(e, cls, "focusedXR", "Z"), state == XR_SESSION_STATE_FOCUSED);
                 if (state == XR_SESSION_STATE_READY) { XrSessionBeginInfo bi = { XR_TYPE_SESSION_BEGIN_INFO, 0, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO }; CHECK(xrBeginSession(sess, &bi)); running = 1; }

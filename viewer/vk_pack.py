@@ -16,7 +16,7 @@ KIND = {
     'SlotBounds': 5,
     'ConstexprSampler': 6,
 }
-SOURCE = {'pos': 0, 'nrm': 1, 'uv': 2, 'pos4': 3, 'zero': 4, 'particle': 5, 'tangent': 6, 'uv1': 7, 'color': 8}
+SOURCE = {'pos': 0, 'nrm': 1, 'uv': 2, 'pos4': 3, 'zero': 4, 'particle': 5, 'tangent': 6, 'uv1': 7, 'color': 8, 'uv2': 9, 'uv3': 10, 'uv4': 11}
 ROLE = {'uniforms': 0, 'constants': 1, 'global': 2, 'view': 3, 'instance': 4}
 FORMAT_WIDTH = {103: 2, 106: 3, 109: 4}
 INPUT_SOURCE = {
@@ -24,9 +24,10 @@ INPUT_SOURCE = {
     'normal': SOURCE['nrm'],
     'tangent': SOURCE['tangent'],
     'texcoord': SOURCE['uv'],
+    'texcoord2': SOURCE['uv2'],
     'texcoord1': SOURCE['uv1'],
-    'cloudFlowTexcoord': SOURCE['uv'],
-    'texcoord4': SOURCE['uv'],
+    'cloudFlowTexcoord': SOURCE['uv3'],
+    'texcoord4': SOURCE['uv4'],
     'color': SOURCE['color'],
     'particleID': SOURCE['particle'],
 }
@@ -157,7 +158,7 @@ def water_params(params, night):
     return result
 
 
-def uniform_blob(family, draw, night, exposure=1.0):
+def uniform_blob(family, draw, night, exposure=1.0, reflection_gain=1.0):
     size, fields = family_uniforms(family)
     size = max(size, 16)
     blob = bytearray(size)
@@ -180,6 +181,10 @@ def uniform_blob(family, draw, night, exposure=1.0):
             write_value(blob, offset, kind, [1 / 2.2])
         if name in params:
             values = numbers(params[name])
+            # The shader multiplies linear IBL by (offset + scale * Fresnel).
+            # Adapt that product independently of the shore's emissive layer.
+            if night and name in ('water_fresnelEffectsSchlickOffset', 'water_fresnelEffectsSchlickScale'):
+                values = [v * reflection_gain for v in values]
             # Adapt only night RGB before the shader mixes layers into UNORM.
             if name in ('emissive_textureLayer2_colorScale', 'emissive_textureLayer2_colorBias',
                         'skydome_textureLayer2_static_colorScale', 'skydome_textureLayer2_static_colorBias'):
@@ -275,7 +280,10 @@ def push_fields(meta):
                 slot = spec['SlotBounds']
                 fields.append((5, stage_id, 0, slot['index'], loc['offset'], field['size'], 0))
             elif isinstance(spec, dict) and 'ConstexprSampler' in spec:
-                fields.append((6, stage_id, 2, 0, loc['offset'], field['size'], 0))
+                words = spec['ConstexprSampler']['sampler']['Constexpr']
+                # Metal constexpr U/V/W address codes occupy three bits each.
+                slot = {0x49: 3, 0: 4, 0xdb: 5}.get(words[0] & 511, 0)
+                fields.append((6, stage_id, 2, slot, loc['offset'], field['size'], 0))
             else:
                 fields.append((0, stage_id, 0, 0, loc['offset'], field['size'], 0))
     for slot in meta['interface']['slots']:
@@ -307,12 +315,17 @@ def screen_params(config, night):
     # The standalone viewer has no video feed. Its white fallback sampler
     # supplies neutral illumination at the environment's ambient luminance.
     tint = config['iblData']['night' if night else 'day']['tint']
+    # The fallback feed is normalized white. Preserve the authored night/day
+    # ratio without attenuating the baked surface a second time by day tint.
+    def luminance(rgb):
+        return sum(c*w for c,w in zip(rgb, (0.2126, 0.7152, 0.0722)))
+    reference = luminance(config['iblData']['day']['tint']) or 1.
     return dict(planeW_sv=region['width'], planeH_sv=region['height'],
                 dockingRegionW_sv=region['width'], dockingRegionH_sv=region['height'],
                 lightspillAmplitudeScale=1, lightspillExtentScale=1,
                 lightspillVideoAverageMix=config.get('lightspillTuning', {}).get('videoAverageMix', 0),
                 videoAverageColor=tint,
-                intensity_sv=sum(c*w for c, w in zip(tint, (0.2126, 0.7152, 0.0722))))
+                intensity_sv=luminance(tint) / reference)
 
 
 def pack_scene(key, exposures=None):
@@ -331,8 +344,21 @@ def pack_scene(key, exposures=None):
         exposures = None
     # The exposure survey samples only a subset of the meshes. Unsampled ADR
     # layers must share their scene's adaptation, not default to unit exposure.
+    display = json.loads((ROOT / 'display_gain.json').read_text()).get(key, 1.)
+    if exposures and display != 1.:
+        exposures = {name: value * display for name, value in exposures.items()
+                     if name.startswith(key + '/')}
     gains = [v for name, v in (exposures or {}).items() if name.startswith(key + '/')]
     scene_gain = median(gains) if gains else 1.0
+    def layer_gain(textures, pattern, fallback):
+        pair = [textures.get(pattern.format(i), '') for i in (1, 2)]
+        ids = [re.fullmatch(r'Texture_(\d+)\.compiledtexture', name) for name in pair]
+        return (exposures or {}).get(f'{key}/{ids[0][1]}/{ids[1][1]}', fallback) if all(ids) else 1.0
+
+    sky_pattern = 'skydome_textureLayer{}_static'
+    sky_gain = next((layer_gain(d['textures'], sky_pattern, 1.0) for d in draws
+                     if d.get('family', '').startswith('ark_skydome')
+                     and sky_pattern.format(2) in (d.get('textures') or {})), 1.0)
     textures = scene.get('textures') or {}
     variants = []
     variant_index = {}
@@ -355,11 +381,9 @@ def pack_scene(key, exposures=None):
             variants.append((name, meta, draw.get('family') or name.rsplit('_', 1)[0], state))
         family = draw.get('family') or name.rsplit('_', 1)[0]
         textures_by_name = draw.get('textures') or {}
-        pattern = 'skydome_textureLayer{}_static' if family.startswith('ark_skydome') else 'emissive_textureLayer{}'
-        pair = [textures_by_name.get(pattern.format(i), '') for i in (1, 2)]
-        ids = [re.fullmatch(r'Texture_(\d+)\.compiledtexture', name) for name in pair]
+        pattern = sky_pattern if family.startswith('ark_skydome') else 'emissive_textureLayer{}'
         fallback = scene_gain if draw.get('flags', {}).get('EnableADRSupport') == 'true' else 1.0
-        exposure = (exposures or {}).get(f'{key}/{ids[0][1]}/{ids[1][1]}', fallback) if all(ids) else 1.0
+        exposure = layer_gain(textures_by_name, pattern, fallback)
         screen_only = (draw.get('flags', {}).get('isEnabled_sv') == 'true'
                        and all(draw['flags'].get(f'emissive_layer{i}IsEnabled') == 'false' for i in (1, 2))
                        and 'illumination_sv' not in textures_by_name)
@@ -389,7 +413,10 @@ def pack_scene(key, exposures=None):
             matrix = transform
         else:
             matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
-        night_blob = uniform_blob(family, draw, True, exposure)[0] if family in ('ark_waterPlane', 'ark_waterBlend') else b''
+        night_blob = b''
+        if family in ('ark_waterPlane', 'ark_waterBlend'):
+            reflection_gain = sky_gain if textures_by_name.get('ibl_textureLayer2') else 1.0
+            night_blob = uniform_blob(family, draw, True, exposure, reflection_gain)[0]
         if screen_only:
             night_draw = dict(draw, params={**screen_params(config, True), **params})
             night_blob = uniform_blob(family, night_draw, True, exposure)[0]
@@ -457,13 +484,18 @@ def pack_scene(key, exposures=None):
         kinds = meta.get('kinds') or {}
         out += struct.pack('<H', len(meta['textures']))
         for name in meta['textures']:
-            source = textures_bound.get(name) or textures_bound.get(resource_alias.get(name, ''))
+            original_name = name.split('__wrap_', 1)[0]
+            source = textures_bound.get(original_name) or textures_bound.get(resource_alias.get(original_name, ''))
             tex_id = 0xFFFF
             if source:
                 parsed = int(source.split('_')[1].split('.')[0])
                 if str(parsed) in textures:
                     tex_id = parsed
             kind = {'2d': 0, 'cube': 1, '3d': 2, 'array': 3}.get(kinds.get(name, 'cube' if name in (meta.get('cubes') or []) else '2d'), 0)
+            # Lower two bits remain texture kind. Zero upper bits retain repeat.
+            modes = ('repeat','clamp_to_edge','mirrored_repeat','clamp_to_zero')
+            u,v = meta.get('address', {}).get(name, ('repeat','repeat'))
+            kind |= (modes.index(u) << 2) | (modes.index(v) << 4)
             put_str(out, name)
             out += struct.pack('<BH', kind, tex_id)
         out += struct.pack('<B', 1 if meta.get('opaque') else 0)
@@ -498,6 +530,8 @@ def main():
         graphs = sum(1 for draw in packed.get('draws') or [] if draw.get('graph'))
         total += draws + graphs
         print(f'{folder.name} draws {draws} graphs {graphs} variants {variants} pack {size}')
+    import sky_exposure
+    sky_exposure.build()
     print('packed draws', total)
 
 

@@ -35,6 +35,11 @@
 /Scene_0.compiledscene
 
 # Third-party checkouts, dumps, and local toolchains
+/viewer/v33/deps/
+/viewer/v35/cache/
+/viewer/v32/stage/
+/viewer/v35/stage/
+/viewer/v35/bindings/
 /viewer/reference/m2v/
 /viewer/reference/far/
 /viewer/reference/Probe.app/

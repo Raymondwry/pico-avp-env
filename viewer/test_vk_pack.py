@@ -22,10 +22,10 @@ def graph_count(data, draws, variants, textures):
 def main():
     layout = {'bindings': [{'binding': 0, 'buffer_index': 30}],
               'attributes': [{'binding': 0, 'format': 103, 'offset': offset}
-                             for offset in (36, 44, 52, 60)]}
-    assert vk_pack.attr_sources({'vertex_input': layout}, 'ark_base') == [2, 7, 4, 2]
+                             for offset in (36, 44, 52, 60, 68)]}
+    assert vk_pack.attr_sources({'vertex_input': layout}, 'ark_base') == [2, 7, 9, 10, 11]
     layout['attributes'] = layout['attributes'][::3]
-    assert vk_pack.attr_sources({'vertex_input': layout}, 'ark_base') == [2, 2]
+    assert vk_pack.attr_sources({'vertex_input': layout}, 'ark_base') == [2, 10]
     config = {'applicationDockingRegion': {'width': 8, 'height': 5},
               'iblData': {'day': {'tint': [1]*3}, 'night': {'tint': [0.25]*3}}}
     for night, intensity in ((False, 1), (True, 0.25)):
@@ -72,6 +72,12 @@ def main():
             assert struct.unpack_from('<3f', blob, offsets['water_fresnelEffectsSchlickOffset']) == f0
             assert struct.unpack_from('<3f', blob, offsets['water_fresnelEffectsSchlickScale']) == tuple(1-v for v in f0)
             assert struct.unpack_from('<4f', blob, offsets['water_flowMapTransform2']) == (2,0,0,3)
+            adapted = vk_pack.uniform_blob(family, draw, night, reflection_gain=4)[0]
+            if night:
+                for field in ('water_fresnelEffectsSchlickOffset', 'water_fresnelEffectsSchlickScale'):
+                    assert struct.unpack_from('<3f', adapted, offsets[field]) == (2, 2, 2)
+            else:
+                assert adapted == blob
     assert (4, 4, 'ushort2', 'renderTargetSize') in water_fields
     assert (0, 4, 'ushort2', 'renderTargetSize') in vk_pack.family_uniforms('ark_waterBlend')[1]
     assert any(name == 'water_flowMapSpeed' for _, _, _, name in water_fields)
@@ -92,6 +98,7 @@ def main():
     yak = read_header('Yak')[0]
     gains = json.loads((ROOT / 'night_exposure.json').read_text())
     gain = vk_pack.median(v for k,v in gains.items() if k.startswith('Yak/'))
+    gain *= json.loads((ROOT / 'display_gain.json').read_text()).get('Yak', 1.)
     for draw in json.loads((ROOT / 'assets/scene/Yak/scene.json').read_text())['draws']:
         scale = draw['params'].get('emissive_textureLayer2_colorScale')
         if scale and draw['flags'].get('EnableADRSupport') == 'true':

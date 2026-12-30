@@ -51,6 +51,16 @@ public class ViewXR extends Activity implements Runnable{
  public void onResume(){super.onResume();if(paused){paused=false;if(!isFinishing())startLoop();}}
  public void onDestroy(){if(current.get()==this)current.clear();haltLoop();crown.close();super.onDestroy();}
  public boolean onKeyUp(int keyCode,android.view.KeyEvent event){if(keyCode==android.view.KeyEvent.KEYCODE_BACK){returnHome();return true;}return super.onKeyUp(keyCode,event);}
+ void saveEye(ByteBuffer pixels,int width,int height){
+ if(!capture || scene==null || !scene.matches("[A-Za-z]+"))return;
+ File dir=getExternalFilesDir(null);
+ if(dir==null)return;
+ File file=new File(dir,scene+"-"+width+"x"+height+".bgra");
+ try(FileOutputStream stream=new FileOutputStream(file)){
+ while(pixels.hasRemaining())stream.getChannel().write(pixels);
+ }catch(IOException ex){android.util.Log.e("Horizon","capture failed",ex);return;}
+ android.util.Log.i("Horizon","capture "+file);
+ }
  boolean capture;
  public void run(){
  try{

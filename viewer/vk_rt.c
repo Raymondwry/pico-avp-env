@@ -135,7 +135,7 @@ struct VkRuntime {
     VkPipelineLayout interaction_layout;
     Interaction interaction;
     Image atlas;
-    VkSampler sampler, water_sampler, post_sampler;
+    VkSampler sampler, water_sampler, post_sampler, graph_samplers[16];
     VkRenderPass scene_pass, post_pass, graph_pass;
     VkShaderModule post_vert, post_frag;
     VkPipeline post_pipeline;
@@ -565,7 +565,7 @@ int vk_runtime_create(VkRuntime **out, VkPhysicalDevice gpu, VkDevice device, Vk
     rt->device = device;
     rt->queue = queue;
     rt->family = family;
-    rt->swap_format = swap_format; rt->direct=swap_format==VK_FORMAT_B8G8R8A8_SRGB; LOG("direct sRGB %d",rt->direct);
+    rt->swap_format = swap_format; rt->direct=0; LOG("direct sRGB %d",rt->direct);
     VkCommandPoolCreateInfo pool_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = family };
     if (vkCreateCommandPool(device, &pool_info, NULL, &rt->pool) != VK_SUCCESS) return 0;
     VkCommandBufferAllocateInfo cmd_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = rt->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
@@ -599,7 +599,7 @@ int vk_runtime_create(VkRuntime **out, VkPhysicalDevice gpu, VkDevice device, Vk
     VkDescriptorSetLayoutBinding post_binding = { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
     VkDescriptorSetLayoutCreateInfo post_layout_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &post_binding };
     if (vkCreateDescriptorSetLayout(device, &post_layout_info, NULL, &rt->post_set_layout) != VK_SUCCESS) return 0;
-    VkPushConstantRange post_push = { .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .offset = 0, .size = 8 };
+    VkPushConstantRange post_push = { .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .offset = 0, .size = 12 };
     VkPipelineLayoutCreateInfo post_pipe = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &rt->post_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &post_push };
     if (vkCreatePipelineLayout(device, &post_pipe, NULL, &rt->post_layout) != VK_SUCCESS) return 0;
 
@@ -631,6 +631,16 @@ int vk_runtime_create(VkRuntime **out, VkPhysicalDevice gpu, VkDevice device, Vk
     sampler_info.anisotropyEnable=caps.samplerAnisotropy;
     sampler_info.maxAnisotropy=2;
     if (vkCreateSampler(device, &sampler_info, NULL, &rt->sampler) != VK_SUCCESS) return 0;
+    const VkSamplerAddressMode modes[] = { VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER };
+    for (unsigned address=1; address<16; ++address) {
+        VkSamplerCreateInfo info = sampler_info;
+        info.addressModeU = modes[address & 3];
+        info.addressModeV = modes[address >> 2];
+        info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+        if (vkCreateSampler(device, &info, NULL, &rt->graph_samplers[address]) != VK_SUCCESS) return 0;
+    }
     sampler_info.anisotropyEnable=VK_FALSE;
     if(vkCreateSampler(device,&sampler_info,NULL,&rt->water_sampler)!=VK_SUCCESS)return 0;
     sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -638,7 +648,7 @@ int vk_runtime_create(VkRuntime **out, VkPhysicalDevice gpu, VkDevice device, Vk
 
     uint32_t view_mask = 1;
     VkAttachmentDescription scene_attachments[2] = {
-        { .format = VK_FORMAT_B8G8R8A8_SRGB, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { .format = VK_FORMAT_R16G16B16A16_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { .format = VK_FORMAT_D32_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL },
     };
     if(rt->direct)scene_attachments[0].finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -654,7 +664,7 @@ int vk_runtime_create(VkRuntime **out, VkPhysicalDevice gpu, VkDevice device, Vk
     VkRenderPassCreateInfo post_rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &post_attachment, .subpassCount = 1, .pSubpasses = &post_sub };
     if (vkCreateRenderPass(device, &post_rp, NULL, &rt->post_pass) != VK_SUCCESS) return 0;
     VkAttachmentDescription graph_attachments[2] = {
-        { .format = VK_FORMAT_B8G8R8A8_SRGB, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        { .format = VK_FORMAT_R16G16B16A16_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { .format = VK_FORMAT_D32_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL },
     };
     if(rt->direct)graph_attachments[0].initialLayout=graph_attachments[0].finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -713,7 +723,7 @@ int vk_runtime_resize(VkRuntime *rt, int eye, uint32_t width, uint32_t height, u
     dst->image_count = image_count;
     dst->views = calloc(image_count, sizeof(VkImageView));
     dst->posts = calloc(image_count, sizeof(VkFramebuffer));
-    if (!rt->direct && !make_image(rt, width, height, 1, 1, 1, 0, VK_FORMAT_B8G8R8A8_SRGB, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &dst->color)) return 0;
+    if (!rt->direct && !make_image(rt, width, height, 1, 1, 1, 0, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &dst->color)) return 0;
     if (!make_image(rt, width, height, 1, 1, 1, 0, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &dst->depth)) return 0;
     if(rt->rates&&!rate_image(rt,dst))return 0;
     VkImageView scene_views[3] = { dst->color.view, dst->depth.view,dst->rate.view };
@@ -724,8 +734,9 @@ int vk_runtime_resize(VkRuntime *rt, int eye, uint32_t width, uint32_t height, u
     for (uint32_t i = 0; i < image_count; i++) {
         VkImageViewCreateInfo view = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = images[i], .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = rt->swap_format, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
         if (vkCreateImageView(rt->device, &view, NULL, &dst->views[i]) != VK_SUCCESS) return 0;
+        dst->images[i]=images[i];
         if(rt->direct){
-            dst->images[i]=images[i];scene_views[0]=dst->views[i];
+            scene_views[0]=dst->views[i];
             if(vkCreateFramebuffer(rt->device,&scene_fb,NULL,&dst->direct[i])!=VK_SUCCESS ||
                vkCreateFramebuffer(rt->device,&graph_fb,NULL,&dst->directGraph[i])!=VK_SUCCESS)return 0;
             continue;
@@ -775,6 +786,9 @@ static int pack_mesh(VkRuntime *rt, Draw *draw, Variant *variant, const uint8_t 
     const uint8_t *normals = positions + vertices * 12;
     const uint8_t *uv = normals + vertices * 12;
     const uint8_t *index = uv + vertices * 8;
+    const uint8_t *uv3 = mesh_extra(mesh, mesh_size, vertices, indices, "vertexUV3", 8);
+    const uint8_t *uv4 = mesh_extra(mesh, mesh_size, vertices, indices, "vertexUV4", 8);
+    const uint8_t *uv2 = mesh_extra(mesh, mesh_size, vertices, indices, "vertexUV2", 8);
     const uint8_t *uv1 = mesh_extra(mesh, mesh_size, vertices, indices, "vertexUV1", 8);
     const uint8_t *tangent = mesh_extra(mesh, mesh_size, vertices, indices, "vertexTangent", 12);
     const uint8_t *color = mesh_extra(mesh, mesh_size, vertices, indices, "vertexColor", 16);
@@ -825,6 +839,9 @@ static int pack_mesh(VkRuntime *rt, Draw *draw, Variant *variant, const uint8_t 
                 memcpy(dst + attr->offset, uv + v * 8, 8);
             } else if (attr->source == 6 && tangent) memcpy(dst + attr->offset, tangent + v * 12, 12);
             else if (attr->source == 7 && uv1) memcpy(dst + attr->offset, uv1 + v * 8, 8);
+            else if (attr->source == 10) memcpy(dst + attr->offset, (uv3 ? uv3 : uv) + v * 8, 8);
+            else if (attr->source == 11) memcpy(dst + attr->offset, (uv4 ? uv4 : uv) + v * 8, 8);
+            else if (attr->source == 9 && uv2) memcpy(dst + attr->offset, uv2 + v * 8, 8);
             else if (attr->source == 8 && color) memcpy(dst + attr->offset, color + v * 16, 16);
         }
         for (int axis = 0; axis < 3; axis++) {
@@ -918,7 +935,14 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
         path[0] = 0; strcat(path, "vk/spirv/"); strcat(path, variant->name); strcat(path, ".vert.spv");
         variant->vert = load_module(rt, manager, path);
         path[0] = 0; strcat(path, "vk/spirv/"); strcat(path, variant->name); strcat(path, ".frag.spv");
-        variant->frag = load_module(rt, manager, path);
+        if (night && !strncmp(variant->name, "ark_skydome", 11)) {
+            char adapted[256] = "vk/";
+            strcat(adapted, scene); strcat(adapted, "/night/");
+            strcat(adapted, variant->name); strcat(adapted, ".frag.spv");
+            variant->frag = load_module(rt, manager, adapted);
+            if (variant->frag) LOG("linear sky adaptation %s", variant->name);
+        }
+        if (!variant->frag) variant->frag = load_module(rt, manager, path);
         if (!variant->vert || !variant->frag || !create_pipeline(rt, variant)) { LOGE("pipeline %s", variant->name); free(pack); return 0; }
     }
     if (max_push > rt->push_bytes) LOGE("push %u exceeds layout", max_push);
@@ -969,7 +993,7 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
                 read_str(&p, tex_name, sizeof(tex_name));
                 graph->kind[t] = version >= 4 ? read_u8(&p) : (strstr(tex_name, "Cube") || strstr(tex_name, "cubemap") ? 1 : 0);
                 graph->texture_id[t] = read_u16(&p);
-                graph->cube[t] = graph->kind[t] == 1;
+                graph->cube[t] = (graph->kind[t] & 3) == 1;
             }
             for (uint16_t t = 20; t < graph->tex_count; t++) {
                 char skip[64];
@@ -1005,6 +1029,12 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
     sampler_info.sampler=rt->water_sampler;
     sampler_write.dstArrayElement=2;
     vkUpdateDescriptorSets(rt->device, 1, &sampler_write, 0, NULL);
+    const unsigned modeIndices[]={5,15,10};
+    for(unsigned j=0;j<3;j++){
+        sampler_info.sampler=rt->graph_samplers[modeIndices[j]];
+        sampler_write.dstArrayElement=3+j;
+        vkUpdateDescriptorSets(rt->device,1,&sampler_write,0,NULL);
+    }
     for (uint32_t i = 0; i < rt->texture_count; i++) {
         Texture *texture = &rt->textures[i];
         VkDescriptorImageInfo info = { .imageView = texture->ready ? texture->image.view : (texture->faces == 6 ? rt->dummycube.view : rt->dummy2d.view), .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
@@ -1075,6 +1105,7 @@ static void fill_push(VkRuntime *rt, Draw *draw, Variant *variant, uint8_t *push
             memcpy(push + field->offset, bounds, 8);
         } else if (field->kind == 6) {
             uint32_t sampler = !strncmp(variant->name,"ark_water",9)?2:1;
+            if (field->index>=3 && field->index<=5) sampler=field->index;
             memcpy(push + field->offset, &sampler, 4);
         } else if (field->kind == 1 && field->cls == 0) {
             uint32_t size = 16;
@@ -1240,9 +1271,11 @@ static int load_graphs(VkRuntime *rt, AAssetManager *manager, const char *scene)
             uint32_t slot = binding - 2;
             Texture *texture = slot < graph->tex_count ? find_texture(rt, graph->texture_id[slot]) : NULL;
             uint8_t kind = slot < graph->tex_count ? graph->kind[slot] : 0;
+            unsigned address = (kind >> 2) & 15;
+            kind &= 3;
             VkImageView fallback = kind == 1 ? rt->dummycube.view : kind == 2 ? rt->dummy3d.view : kind == 3 ? rt->dummyarray.view : rt->dummy2d.view;
             int match = texture && texture->ready && texture->image.kind == kind;
-            images[slot] = (VkDescriptorImageInfo){ .sampler = rt->sampler, .imageView = match ? texture->image.view : fallback, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            images[slot] = (VkDescriptorImageInfo){ .sampler = address ? rt->graph_samplers[address] : rt->sampler, .imageView = match ? texture->image.view : fallback, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
             writes[write_count++] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = graph->set, .dstBinding = binding, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &images[slot] };
         }
         vkUpdateDescriptorSets(rt->device, write_count, writes, 0, NULL);
@@ -1263,8 +1296,8 @@ void vk_runtime_capture(VkRuntime *rt, JNIEnv *env, jobject obj) {
     if (!make_buffer(rt, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &readback)) goto done;
     if (vkResetCommandBuffer(rt->cmd, 0) || vkBeginCommandBuffer(rt->cmd, &begin)) goto done;
-    VkImage source=rt->direct?eye->rendered:eye->color.image;
-    VkImageLayout layout=rt->direct?VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkImage source=eye->rendered;
+    VkImageLayout layout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     barrier(rt->cmd, source, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
     vkCmdCopyImageToBuffer(rt->cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &region);
@@ -1476,8 +1509,8 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
         }
         vkCmdEndRenderPass(rt->cmd);
     }
+    dst->rendered=dst->images[image_index];
     if(rt->direct){
-        dst->rendered=dst->images[image_index];
         return !eye || (vkEndCommandBuffer(rt->cmd)==VK_SUCCESS && submit_wait(rt));
     }
     VkMemoryBarrier sample = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -1493,8 +1526,8 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
     vkCmdSetScissor(rt->cmd, 0, 1, &scissor);
     vkCmdBindPipeline(rt->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rt->post_pipeline);
     vkCmdBindDescriptorSets(rt->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rt->post_layout, 0, 1, &rt->post_set[eye], 0, NULL);
-    float pc[2] = { alpha, gamma };
-    vkCmdPushConstants(rt->cmd, rt->post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8, pc);
+    float pc[3] = { alpha, gamma, time_of_day };
+    vkCmdPushConstants(rt->cmd, rt->post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), pc);
     vkCmdDraw(rt->cmd, 3, 1, 0, 0);
     vkCmdEndRenderPass(rt->cmd);
     return !eye || (vkEndCommandBuffer(rt->cmd) == VK_SUCCESS && submit_wait(rt));
@@ -1547,6 +1580,7 @@ void vk_runtime_destroy(VkRuntime *rt) {
     if (rt->scene_pass) vkDestroyRenderPass(rt->device, rt->scene_pass, NULL);
     if (rt->graph_pass) vkDestroyRenderPass(rt->device, rt->graph_pass, NULL);
     if (rt->post_pass) vkDestroyRenderPass(rt->device, rt->post_pass, NULL);
+    for (unsigned i=1; i<16; ++i) if (rt->graph_samplers[i]) vkDestroySampler(rt->device,rt->graph_samplers[i],NULL);
     if (rt->sampler) vkDestroySampler(rt->device, rt->sampler, NULL);
     if(rt->water_sampler)vkDestroySampler(rt->device,rt->water_sampler,NULL);
     if (rt->post_sampler) vkDestroySampler(rt->device, rt->post_sampler, NULL);

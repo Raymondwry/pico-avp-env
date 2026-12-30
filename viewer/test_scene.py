@@ -11,7 +11,25 @@ def mesh_ok(path):
     data = path.read_bytes()
     vertices, indices = struct.unpack_from('<II', data)
     expect = 8 + vertices * 32 + indices * 2
-    assert vertices > 0 and indices >= 3 and indices % 3 == 0 and len(data) == expect, path
+    assert vertices > 0 and indices >= 3 and indices % 3 == 0, path
+    if len(data) > expect:
+        assert data[expect:expect+4] == b'HZMX', path
+        count, = struct.unpack_from('<I', data, expect + 4)
+        expect += 8
+        seen = set()
+        for _ in range(count):
+            n, = struct.unpack_from('<H', data, expect)
+            expect += 2
+            name = data[expect:expect+n].decode()
+            assert name and name not in seen, path
+            seen.add(name)
+            expect += n
+            size, = struct.unpack_from('<I', data, expect)
+            assert size in (vertices*8, vertices*12, vertices*16), path
+            if name in ('vertexUV1', 'vertexUV2', 'vertexUV3', 'vertexUV4'):
+                assert size == vertices*8, path
+            expect += 4 + size
+    assert len(data) == expect, path
     return vertices, indices
 
 
