@@ -352,7 +352,16 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
         height[eye] = sizes[eye].maxImageRectHeight>=3552?3552:sizes[eye].maxImageRectHeight;
         __android_log_print(4, "Horizon", "eye %d %dx%d", eye, width[eye], height[eye]);
     }
-    if (!vk_runtime_create(&runtime, gpu, vk_device, queue, family, (VkFormat)fmt,rates)) { __android_log_print(6, "Horizon", "vulkan runtime"); goto end; }
+    int mv=0;
+    if(rates && width[0]==width[1] && height[0]==height[1] &&
+       (streq(scene,"Jellyfish") || streq(scene,"Ibis"))){
+        VkPhysicalDeviceFragmentShadingRatePropertiesKHR props={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 gpu_props={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,.pNext=&props};
+        vkGetPhysicalDeviceProperties2(gpu,&gpu_props);
+        mv=props.layeredShadingRateAttachments;
+        __android_log_print(4,"Horizon","layered VRS=%d viewMask=%d",mv,mv?3:1);
+    }
+    if (!vk_runtime_create(&runtime, gpu, vk_device, queue, family, (VkFormat)fmt,rates,mv)) { __android_log_print(6, "Horizon", "vulkan runtime"); goto end; }
     XrCompositionLayerPassthroughFB pass = { XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB };
     int capture=(*e)->GetBooleanField(e,obj,(*e)->GetFieldID(e,cls,"capture","Z"));
     int alpha = 0;
@@ -371,6 +380,7 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
     (*e)->SetBooleanField(e, obj, mixed_field, pass.layerHandle || alpha);
     for (int i = 0; i < 2; i++) {
         XrSwapchainCreateInfo si = { XR_TYPE_SWAPCHAIN_CREATE_INFO, 0, 0, XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | ((capture)?XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT:0), fmt, 1, width[i], height[i], 1, 1, 1 };
+        if(mv)si.arraySize=2;
         CHECK(xrCreateSwapchain(sess, &si, &swap[i]));
         for (int j = 0; j < 8; j++) imgs[i][j].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR;
         CHECK(xrEnumerateSwapchainImages(swap[i], 0, &count, 0));
@@ -379,6 +389,7 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
         VkImage images[8];
         for (uint32_t j = 0; j < count; j++) images[j] = imgs[i][j].image;
         if (!vk_runtime_resize(runtime, i, width[i], height[i], count, images)) { __android_log_print(6, "Horizon", "swapchain views"); goto end; }
+        if(mv){swap[1]=swap[0];break;}
     }
     if ((*e)->GetBooleanField(e, obj, stop)) { result = 0; goto end; }
     if (!vk_runtime_load(runtime, e, assets, scene, night)) { __android_log_print(6, "Horizon", "scene load %s", scene); goto end; }
@@ -534,11 +545,13 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
                 rendered_at=0;
                 struct timespec before, after;
                 clock_gettime(CLOCK_MONOTONIC, &before);
+                uint32_t index;
                 for (int i = 0; i < 2; i++) {
-                    uint32_t index;
+                    if(!mv || !i){
                     CHECK(xrAcquireSwapchainImage(swap[i], 0, &index));
                     XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, 0, XR_INFINITE_DURATION };
                     CHECK(xrWaitSwapchainImage(swap[i], &wi));
+                    }
                     float view_m[16], proj[16], world_to_proj[16];
                     XrQuaternionf q = v[i].pose.orientation;
                     XrVector3f p = v[i].pose.position;
@@ -557,10 +570,10 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject 
                         xrEndFrame(sess, &fe);
                         goto end;
                     }
-                    pv[i] = (XrCompositionLayerProjectionView){ XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, 0, v[i].pose, v[i].fov, { swap[i], { { (width[i]-extent.width)/2, (height[i]-extent.height)/2 }, { extent.width, extent.height } }, 0 } };
+                    pv[i] = (XrCompositionLayerProjectionView){ XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, 0, v[i].pose, v[i].fov, { swap[i], { { (width[i]-extent.width)/2, (height[i]-extent.height)/2 }, { extent.width, extent.height } }, mv?i:0 } };
                 }
                 if (!submitted && capture) vk_runtime_capture(runtime,e,obj);
-                for(int i=0;i<2;i++) CHECK(xrReleaseSwapchainImage(swap[i], 0));
+                for(int i=0;i<(mv?1:2);i++) CHECK(xrReleaseSwapchainImage(swap[i], 0));
                 clock_gettime(CLOCK_MONOTONIC, &after);
                 // One command buffer and one fence for both eyes. Exclude startup and xrWaitFrame.
                 if (submitted && frame.predictedDisplayPeriod > 0) {

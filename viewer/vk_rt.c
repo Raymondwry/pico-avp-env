@@ -145,7 +145,8 @@ struct VkRuntime {
     VkSampler sampler, water_sampler, post_sampler, graph_samplers[16];
     VkRenderPass scene_pass, post_pass;
     VkDescriptorSetLayout input_layout;
-    int tile_hdr;
+    int tile_hdr, mv;
+    float left_focus[3];
     VkShaderModule post_vert, post_frag;
     VkPipeline post_pipeline;
     VkRenderPass terrain_pass;
@@ -654,7 +655,7 @@ static int create_post_pipeline(VkRuntime *rt,AAssetManager *manager) {
     VkPushConstantRange push={VK_SHADER_STAGE_VERTEX_BIT,0,128};
     VkPipelineLayoutCreateInfo layout={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=1,.pSetLayouts=&rt->post_set_layout,.pushConstantRangeCount=1,.pPushConstantRanges=&push};
     if(vkCreatePipelineLayout(rt->device,&layout,NULL,&rt->interaction_layout)!=VK_SUCCESS)return 0;
-    stages[0].module=load_module(rt,manager,"vk/interaction.vert.spv");
+    stages[0].module=load_module(rt,manager,rt->mv?"vk/mv/interaction.vert.spv":"vk/interaction.vert.spv");
     stages[1].module=load_module(rt,manager,"vk/interaction.frag.spv");
     info.layout=rt->interaction_layout;
     info.renderPass=rt->scene_pass;
@@ -684,10 +685,10 @@ static int create_post_pipeline(VkRuntime *rt,AAssetManager *manager) {
 }
 
 #include "rate26.h"
-int vk_runtime_create(VkRuntime **out, VkPhysicalDevice gpu, VkDevice device, VkQueue queue, uint32_t family, VkFormat swap_format, int rates) {
+int vk_runtime_create(VkRuntime **out, VkPhysicalDevice gpu, VkDevice device, VkQueue queue, uint32_t family, VkFormat swap_format, int rates, int stereo) {
     VkRuntime *rt = calloc(1, sizeof(*rt));
     if (!rt) return 0;
-    rt->rates=rates; rt->gpu = gpu;
+    rt->mv=stereo; rt->rates=rates; rt->gpu = gpu;
     rt->device = device;
     rt->queue = queue;
     rt->family = family;
@@ -779,7 +780,7 @@ int vk_runtime_create(VkRuntime **out, VkPhysicalDevice gpu, VkDevice device, Vk
     sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (vkCreateSampler(device, &sampler_info, NULL, &rt->post_sampler) != VK_SUCCESS) return 0;
 
-    uint32_t view_mask = 1;
+    uint32_t view_mask = rt->mv?3:1;
     VkAttachmentDescription scene_attachments[2] = {
         { .format = VK_FORMAT_R16G16B16A16_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
         { .format = VK_FORMAT_D32_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL },
@@ -792,7 +793,7 @@ int vk_runtime_create(VkRuntime **out, VkPhysicalDevice gpu, VkDevice device, Vk
     VkSubpassDescription subpass = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &color_ref, .pDepthStencilAttachment = &depth_ref };
     VkRenderPassMultiviewCreateInfo mv = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO, .subpassCount = 1, .pViewMasks = &view_mask };
     VkRenderPassCreateInfo scene_rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .pNext = &mv, .attachmentCount = 2, .pAttachments = scene_attachments, .subpassCount = 1, .pSubpasses = &subpass };
-    if (rates ? !rate_pass(device,scene_attachments,1,rt->tile_hdr?swap_format:VK_FORMAT_UNDEFINED,&rt->scene_pass) : vkCreateRenderPass(device, &scene_rp, NULL, &rt->scene_pass) != VK_SUCCESS) return 0;
+    if (rates ? !rate_pass(device,scene_attachments,view_mask,rt->tile_hdr?swap_format:VK_FORMAT_UNDEFINED,&rt->scene_pass) : vkCreateRenderPass(device, &scene_rp, NULL, &rt->scene_pass) != VK_SUCCESS) return 0;
     LOG("tile HDR %d",rt->tile_hdr);
     if(rates && !rt->direct){
         scene_attachments[1].storeOp=VK_ATTACHMENT_STORE_OP_STORE;
@@ -859,14 +860,14 @@ int vk_runtime_resize(VkRuntime *rt, int eye, uint32_t width, uint32_t height, u
     dst->posts = calloc(image_count, sizeof(VkFramebuffer));
     VkImageUsageFlags hdr_usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
         (rt->tile_hdr ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT);
-    if (!rt->direct && !make_image(rt, width, height, 1, 1, 1, 0, VK_FORMAT_R16G16B16A16_SFLOAT, hdr_usage, VK_IMAGE_ASPECT_COLOR_BIT, &dst->color)) return 0;
-    if (!make_image(rt, width, height, 1, 1, 1, 0, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &dst->depth)) return 0;
+    if (!rt->direct && !make_image(rt, width, height, 1, 1, rt->mv?2:1, rt->mv?3:0, VK_FORMAT_R16G16B16A16_SFLOAT, hdr_usage, VK_IMAGE_ASPECT_COLOR_BIT, &dst->color)) return 0;
+    if (!make_image(rt, width, height, 1, 1, rt->mv?2:1, rt->mv?3:0, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, &dst->depth)) return 0;
     if(rt->rates&&!rate_image(rt,dst))return 0;
     VkImageView scene_views[4] = { dst->color.view, dst->depth.view,dst->rate.view };
     VkFramebufferCreateInfo scene_fb = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rt->scene_pass, .attachmentCount = rt->rates?3:2, .pAttachments = scene_views, .width = width, .height = height, .layers = 1 };
     if (!rt->direct && !rt->tile_hdr && vkCreateFramebuffer(rt->device, &scene_fb, NULL, &dst->scene_fb) != VK_SUCCESS) return 0;
     for (uint32_t i = 0; i < image_count; i++) {
-        VkImageViewCreateInfo view = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = images[i], .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = rt->swap_format, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        VkImageViewCreateInfo view = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = images[i], .viewType = rt->mv?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D, .format = rt->swap_format, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, rt->mv?2:1 } };
         if (vkCreateImageView(rt->device, &view, NULL, &dst->views[i]) != VK_SUCCESS) return 0;
         dst->images[i]=images[i];
         if(rt->tile_hdr){
@@ -1397,9 +1398,9 @@ static int graph_program(VkRuntime *rt,AAssetManager *manager,const char *scene,
     // Older packs omit reflection data. Always keep position for bounds.
     g->inputs=mask && bytes==2 && mask[1]<16 ? (mask[0]|(mask[1]<<8)|1) : 0xfff;
     free(mask);
-    snprintf(path,sizeof(path),"vk/graphs/%s/%s/graph.vert.spv",scene,g->name);
+    snprintf(path,sizeof(path),rt->mv?"vk/mv/%s/%s/graph.vert.spv":"vk/graphs/%s/%s/graph.vert.spv",scene,g->name);
     g->vert=load_module(rt,manager,path);
-    snprintf(path,sizeof(path),"vk/graphs/%s/%s/graph.frag.spv",scene,g->name);
+    snprintf(path,sizeof(path),rt->mv?"vk/mv/%s/%s/graph.frag.spv":"vk/graphs/%s/%s/graph.frag.spv",scene,g->name);
     g->frag=load_module(rt,manager,path);
     if(!g->vert || !g->frag || !create_graph_pipeline(rt,g))return 0;
     g->owns_pipeline=1;
@@ -1485,7 +1486,7 @@ static int load_graphs(VkRuntime *rt, AAssetManager *manager, const char *scene)
         }
         VkDescriptorSetAllocateInfo set_ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = rt->graph_pool, .descriptorSetCount = 1, .pSetLayouts = &rt->graph_set_layout };
         if (vkAllocateDescriptorSets(rt->device, &set_ai, &graph->set) != VK_SUCCESS) continue;
-        VkDescriptorBufferInfo frame_info = { graph->frame.buffer, 0, 96 };
+        VkDescriptorBufferInfo frame_info = { graph->frame.buffer, 0, rt->mv?512:96 };
         VkDescriptorBufferInfo args_info = { graph->args_buf.buffer, 0, graph->args_buf.size };
         VkWriteDescriptorSet writes[22];
         VkDescriptorImageInfo images[20];
@@ -1639,8 +1640,8 @@ static int outside(const Draw *d,const float *m){
 }
 
 int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D extent, const float *world_to_proj, const float *eye_pos, const float *head, float time, float time_of_day, float alpha, float gamma,const float *focus) {
-    if (!rt->loaded || eye < 0 || eye > 1 || image_index >= rt->eyes[eye].image_count) return 0;
-    Eye *dst = &rt->eyes[eye];
+    if (!rt->loaded || eye < 0 || eye > 1 || image_index >= rt->eyes[rt->mv?0:eye].image_count) return 0;
+    Eye *dst = &rt->eyes[rt->mv?0:eye];
     memcpy(((uint8_t*)rt->view.mapped+256*eye), world_to_proj, 64);
     memcpy((uint8_t *)((uint8_t*)rt->view.mapped+256*eye) + 128, eye_pos, 12);
     ((uint32_t *)((uint8_t*)rt->view.mapped+256*eye))[40] = 1;
@@ -1679,8 +1680,8 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
             // Graph-only passes use infinite reversed Z. Mixed passes share the legacy depth buffer.
             if (!rt->draw_count) clip[4 * col + 2] = 0.05f * m[3];
         }
-        graph->culled=graph->fixed_position && outside_box(graph->low,graph->high,clip);
-        if(graph->culled)continue;
+        graph->culled=(!rt->mv || !eye || graph->culled) && graph->fixed_position && outside_box(graph->low,graph->high,clip);
+        if(graph->culled && !rt->mv)continue;
         // Graph positions remain local. Invert the orthogonal scaled basis for the eye too.
         const float *p = graph->placement;
         for (int axis = 0; axis < 3; axis++) {
@@ -1692,6 +1693,11 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
         memcpy((uint8_t *)((uint8_t*)graph->frame.mapped+256*eye) + 76, &time, 4);
         float tod[4] = { time_of_day, time_of_day >= 0.5f ? 1.0f : 0.0f, 0, 0 };
         memcpy((uint8_t *)((uint8_t*)graph->frame.mapped+256*eye) + 80, tod, 16);
+    }
+    // Fill both 256-byte view records before recording the single stereo pass.
+    if(rt->mv){
+        if(!eye){memcpy(rt->left_focus,focus,sizeof(rt->left_focus));return 1;}
+        eye=0;
     }
     if (!eye && vkResetCommandBuffer(rt->cmd, 0) != VK_SUCCESS) return 0;
     VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
@@ -1832,13 +1838,14 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
         }
         if(!rt->logged_graphs && rt->graph_count){
             LOG("graph eye=%d visible=%u/%u binds=%u",eye,visible,rt->ordered_graphs,binds);
-            if(eye)rt->logged_graphs=1;
+            if(eye || rt->mv)rt->logged_graphs=1;
         }
         if(interactive){
             vkCmdBindPipeline(rt->cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,rt->interaction_pipeline);
             vkCmdBindDescriptorSets(rt->cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,rt->interaction_layout,0,1,&rt->post_set[2],0,NULL);
             float shape[32]={0};
-            memcpy(shape,world_to_proj,64);
+            if(rt->mv)memcpy(shape,&rt->view.address,sizeof(VkDeviceAddress));
+            else memcpy(shape,world_to_proj,64);
             memcpy(shape+16,ui->position,32);
             memcpy(shape+24,ui->right,16);
             memcpy(shape+28,ui->up,16);
@@ -1872,7 +1879,7 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
     vkCmdPushConstants(rt->cmd, rt->post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), pc);
     vkCmdDraw(rt->cmd, 3, 1, 0, 0);
     vkCmdEndRenderPass(rt->cmd);
-    return !eye || (vkEndCommandBuffer(rt->cmd) == VK_SUCCESS && submit_wait(rt));
+    return (!eye && !rt->mv) || (vkEndCommandBuffer(rt->cmd) == VK_SUCCESS && submit_wait(rt));
 }
 
 void vk_runtime_destroy(VkRuntime *rt) {

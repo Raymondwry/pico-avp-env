@@ -46,37 +46,46 @@ static int rate_pass(VkDevice device, VkAttachmentDescription *src, uint32_t mas
 
 static int rate_image(VkRuntime *rt, Eye *eye){
     uint32_t w=(eye->width+15)/16,h=(eye->height+15)/16;
-    if(!make_image(rt,w,h,1,1,1,0,VK_FORMAT_R8_UINT,VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR,VK_IMAGE_ASPECT_COLOR_BIT,&eye->rate))return 0;
+    if(!make_image(rt,w,h,1,1,rt->mv?2:1,rt->mv?3:0,VK_FORMAT_R8_UINT,VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR,VK_IMAGE_ASPECT_COLOR_BIT,&eye->rate))return 0;
     eye->tier=-1;
-    return make_buffer(rt,w*h,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,&eye->tiles);
+    if(rt->mv)rt->eyes[1].tier=-1;
+    return make_buffer(rt,w*h*(rt->mv?2:1),VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,&eye->tiles);
 }
 
 // Eye-local coherent transfer buffers are reused after the stereo fence completes.
-static void update_rate(VkRuntime *rt,Eye *eye,const float *focus){
-    uint32_t w=eye->rate.width,h=eye->rate.height;
+static int fill_rate(Eye *eye,const float *focus,uint8_t *tiles,uint32_t w,uint32_t h){
     int fallback=focus[2]<0;
     float pressure=fallback?-1.f-focus[2]:focus[2];
     int level=(int)(pressure*4+.5f);
     int x0=(int)(focus[0]*w),y0=(int)(focus[1]*h),tier=level+5*fallback;
-    int initial=eye->tier<0;
-    if(eye->tier==tier&&x0==eye->focusX&&y0==eye->focusY)return;
+    if(eye->tier==tier&&x0==eye->focusX&&y0==eye->focusY)return 0;
     eye->focusX=x0;eye->focusY=y0;eye->tier=tier;
     // Never shrink the tracked 1x1 core under load. Widen it on tracking loss.
     float f=fallback?.19f-.0175f*level:.12f;
     float mid=fallback?.40f-.033f*level:.36f-.025f*level;
     for(uint32_t y=0;y<h;y++){
         float v=(y+.5f)/h-focus[1];
-        uint8_t *row=(uint8_t*)eye->tiles.mapped+y*w;
+        uint8_t *row=tiles+y*w;
         if(v*v>=mid*mid){memset(row,10,w);continue;}
         for(uint32_t x=0;x<w;x++){
             float u=(x+.5f)/w-focus[0],r=u*u+v*v;
             row[x]=r<f*f?0:r<mid*mid?5:10;
         }
     }
+    return 1;
+}
+
+static void update_rate(VkRuntime *rt,Eye *eye,const float *focus){
+    uint32_t w=eye->rate.width,h=eye->rate.height,layers=rt->mv?2:1;
+    int initial=eye->tier<0;
+    uint8_t *tiles=eye->tiles.mapped;
+    int dirty=fill_rate(eye,rt->mv?rt->left_focus:focus,tiles,w,h);
+    if(rt->mv)dirty|=fill_rate(&rt->eyes[1],focus,tiles+w*h,w,h);
+    if(!dirty)return;
     VkImageLayout read=VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
     VkAccessFlags access=VK_ACCESS_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR;
-    barrier(rt->cmd,eye->rate.image,initial?VK_IMAGE_LAYOUT_UNDEFINED:read,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,initial?0:access,VK_ACCESS_TRANSFER_WRITE_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,1);
-    VkBufferImageCopy copy={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={w,h,1}};
+    barrier(rt->cmd,eye->rate.image,initial?VK_IMAGE_LAYOUT_UNDEFINED:read,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,initial?0:access,VK_ACCESS_TRANSFER_WRITE_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,layers);
+    VkBufferImageCopy copy={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,layers},.imageExtent={w,h,1}};
     vkCmdCopyBufferToImage(rt->cmd,eye->tiles.buffer,eye->rate.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
-    barrier(rt->cmd,eye->rate.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,read,VK_ACCESS_TRANSFER_WRITE_BIT,access,VK_IMAGE_ASPECT_COLOR_BIT,1,1);
+    barrier(rt->cmd,eye->rate.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,read,VK_ACCESS_TRANSFER_WRITE_BIT,access,VK_IMAGE_ASPECT_COLOR_BIT,1,layers);
 }
