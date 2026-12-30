@@ -88,6 +88,7 @@ typedef struct {
     Buffer vertex, index, uniforms, instance, runtime;
     float center[3], low[3], high[3];
     int bounded;
+    uint8_t push[2][256];
     uint32_t index_count;
     int ready;
 } Draw;
@@ -167,6 +168,7 @@ struct VkRuntime {
     uint32_t graph_order[320], ordered_graphs;
     int logged_graphs;
     uint32_t push_bytes;
+    VkExtent2D uniform_extent;
     float far_plane;
     int night;
     int loaded;
@@ -349,7 +351,69 @@ static int submit_wait(VkRuntime *rt) {
     return 1;
 }
 
-static int upload_texture(VkRuntime *rt, AAssetManager *manager, Texture *texture) {
+typedef struct {
+    Buffer staging;
+    VkCommandBuffer cmd;
+    VkFence fence;
+    size_t used;
+    int pending;
+} UploadSlot;
+
+typedef struct {
+    UploadSlot slots[2];
+    unsigned submitted;
+    int failed;
+} UploadQueue;
+
+static int finish_upload(VkRuntime *rt,UploadSlot *slot){
+    if(!slot->pending)return 1;
+    if(vkWaitForFences(rt->device,1,&slot->fence,VK_TRUE,UINT64_MAX)!=VK_SUCCESS)return 0;
+    slot->pending=0;
+    return vkResetFences(rt->device,1,&slot->fence)==VK_SUCCESS;
+}
+
+static int flush_upload(VkRuntime *rt,UploadQueue *q){
+    UploadSlot *slot=&q->slots[q->submitted%2];
+    if(!slot->used)return 1;
+    VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&slot->cmd};
+    if(vkEndCommandBuffer(slot->cmd)!=VK_SUCCESS ||
+       vkQueueSubmit(rt->queue,1,&submit,slot->fence)!=VK_SUCCESS)return 0;
+    slot->pending=1;
+    slot->used=0;
+    q->submitted++;
+    return 1;
+}
+
+// The CPU fills one coherent buffer while the graphics queue drains the other.
+// Never overwrite a submitted range until its own fence has completed.
+static UploadSlot *reserve_upload(VkRuntime *rt,UploadQueue *q,size_t bytes){
+    UploadSlot *slot=&q->slots[q->submitted%2];
+    if(slot->used && bytes>slot->staging.size-slot->used){
+        if(!flush_upload(rt,q))return NULL;
+        slot=&q->slots[q->submitted%2];
+    }
+    if(slot->used)return slot;
+    if(!finish_upload(rt,slot))return NULL;
+    if(!slot->cmd){
+        VkCommandBufferAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool=rt->pool,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};
+        VkFenceCreateInfo fi={.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if(vkAllocateCommandBuffers(rt->device,&ai,&slot->cmd)!=VK_SUCCESS ||
+           vkCreateFence(rt->device,&fi,NULL,&slot->fence)!=VK_SUCCESS)return NULL;
+    }
+    if(bytes>slot->staging.size){
+        drop_buffer(rt,&slot->staging);
+        size_t capacity=bytes<(16u<<20)?(16u<<20):bytes;
+        if(!make_buffer(rt,capacity,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,&slot->staging)
+            || !slot->staging.mapped)return NULL;
+    }
+    VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    return vkBeginCommandBuffer(slot->cmd,&begin)==VK_SUCCESS?slot:NULL;
+}
+
+static int upload_texture(VkRuntime *rt, AAssetManager *manager, Texture *texture,UploadQueue *q) {
     size_t size = 0;
     uint8_t *data = read_asset(manager, texture->path, &size);
     if (!data || size < 64) { free(data); return 0; }
@@ -372,7 +436,7 @@ static int upload_texture(VkRuntime *rt, AAssetManager *manager, Texture *textur
     else if (faces == 6) kind = 1;
     texture->faces = faces == 6 ? 6 : 1;
     if (!make_image(rt, width, height, image_depth, levels, layers, kind, format, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &texture->image)) { free(data); return 0; }
-    size_t cursor = 64 + kv;
+    size_t cursor = 64u + (size_t)kv;
     size_t payload = 0;
     uint32_t slices = kind == 2 ? 1 : layers;
     uint32_t copies_n = levels * slices;
@@ -384,15 +448,15 @@ static int upload_texture(VkRuntime *rt, AAssetManager *manager, Texture *textur
         memcpy(&bytes, data + scan, 4);
         uint32_t slice_bytes = (kind == 2 || kind == 3) ? (slices ? bytes / slices : bytes) : bytes;
         if (kind == 0 || kind == 1) slice_bytes = bytes;
-        payload += ((slice_bytes + 15u) & ~15u) * slices;
-        scan += 4 + bytes * ((kind == 0 || kind == 1) ? faces : 1);
+        payload += (((size_t)slice_bytes + 15) & ~(size_t)15) * slices;
+        scan += 4 + (size_t)bytes * ((kind == 0 || kind == 1) ? faces : 1);
         if (scan > size) { free(copies); free(data); return 0; }
     }
-    drop_buffer(rt, &rt->staging);
-    if (!copies || !make_buffer(rt, payload, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &rt->staging)) {
-        free(copies); free(data); return 0;
-    }
-    size_t written = 0;
+    if(!copies || !payload){free(copies);free(data);return 0;}
+    UploadSlot *slot=reserve_upload(rt,q,payload);
+    if(!slot){q->failed=1;free(copies);free(data);return 0;}
+    size_t written=slot->used;
+    slot->used+=payload;
     uint32_t copy = 0;
     for (uint32_t level = 0; level < levels; level++) {
         uint32_t bytes;
@@ -403,8 +467,8 @@ static int upload_texture(VkRuntime *rt, AAssetManager *manager, Texture *textur
         uint32_t mip_d = image_depth >> level ? image_depth >> level : 1;
         uint32_t slice_bytes = (kind == 2 || kind == 3) ? bytes / slices : bytes;
         for (uint32_t slice = 0; slice < slices; slice++) {
-            written = (written + 15u) & ~15u;
-            memcpy((uint8_t *)rt->staging.mapped + written, data + cursor, slice_bytes);
+            written = (written + 15) & ~(size_t)15;
+            memcpy((uint8_t *)slot->staging.mapped + written, data + cursor, slice_bytes);
             copies[copy++] = (VkBufferImageCopy){
                 .bufferOffset = written,
                 .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, slice, 1 },
@@ -415,17 +479,13 @@ static int upload_texture(VkRuntime *rt, AAssetManager *manager, Texture *textur
         }
     }
     free(data);
-    VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-    vkBeginCommandBuffer(rt->cmd, &begin);
-    barrier(rt->cmd, texture->image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, levels, layers);
-    vkCmdCopyBufferToImage(rt->cmd, rt->staging.buffer, texture->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copies_n, copies);
-    barrier(rt->cmd, texture->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, levels, layers);
-    vkEndCommandBuffer(rt->cmd);
-    int ok = submit_wait(rt);
+    barrier(slot->cmd, texture->image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, levels, layers);
+    vkCmdCopyBufferToImage(slot->cmd, slot->staging.buffer, texture->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copies_n, copies);
+    barrier(slot->cmd, texture->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, levels, layers);
     free(copies);
     texture->metal = metal_format(internal);
-    texture->ready = ok;
-    return ok;
+    texture->ready = 1;
+    return 1;
 }
 
 static int make_dummy(VkRuntime *rt, uint32_t layers, uint8_t kind, Image *image) {
@@ -946,6 +1006,7 @@ static int pack_mesh(VkRuntime *rt, Draw *draw, Variant *variant, const uint8_t 
 }
 
 static int load_graphs(VkRuntime *rt, AAssetManager *manager, const char *scene);
+static void fill_push(VkRuntime *rt, Draw *draw, Variant *variant, uint8_t *push,int eye);
 
 int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scene, int night) {
     AAssetManager *manager = AAssetManager_fromJava(env, assets);
@@ -1099,10 +1160,24 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
     }
     free(pack);
     uint32_t uploaded = 0;
-    for (uint32_t i = 0; i < rt->texture_count; i++) {
-        if (upload_texture(rt, manager, &rt->textures[i])) uploaded++;
+    UploadQueue uploads={0};
+    for (uint32_t i = 0; i < rt->texture_count && !uploads.failed; i++) {
+        if (upload_texture(rt, manager, &rt->textures[i],&uploads)) uploaded++;
         else LOGE("texture %s", rt->textures[i].path);
     }
+    if(!uploads.failed && !flush_upload(rt,&uploads))uploads.failed=1;
+    for(int i=0;i<2;i++){
+        UploadSlot *slot=&uploads.slots[i];
+        if(!finish_upload(rt,slot)){
+            vkDeviceWaitIdle(rt->device);
+            uploads.failed=1;
+        }
+        if(slot->cmd)vkFreeCommandBuffers(rt->device,rt->pool,1,&slot->cmd);
+        if(slot->fence)vkDestroyFence(rt->device,slot->fence,NULL);
+        drop_buffer(rt,&slot->staging);
+    }
+    if(uploads.failed){LOGE("texture upload submission failed");return 0;}
+    LOG("texture uploads %u in %u batches",uploaded,uploads.submitted);
     VkDescriptorImageInfo sampler_info = { .sampler = rt->sampler };
     VkWriteDescriptorSet sampler_write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = rt->scene_set, .dstBinding = 2, .dstArrayElement = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &sampler_info };
     vkUpdateDescriptorSets(rt->device, 1, &sampler_write, 0, NULL);
@@ -1157,6 +1232,9 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
         memset(draw->instance.mapped, 0, 112);
         memcpy(draw->instance.mapped, draw->transform, 64);
         memcpy((uint8_t *)draw->instance.mapped + 64, draw->transform, 48);
+        // Only buffer contents change per frame. Device addresses and texture
+        // bindings are fixed for this scene; the two eyes have different bases.
+        for(int eye=0;eye<2;eye++)fill_push(rt,draw,variant,draw->push[eye],eye);
         draw->ready = 1;
         ready++;
     }
@@ -1569,11 +1647,13 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
     if (!eye) {
     memcpy((uint8_t *)rt->global.mapped + 16, &time, 4);
     uint32_t frame_count = (uint32_t)(time * 60.0f);
+    int resized=extent.width!=rt->uniform_extent.width || extent.height!=rt->uniform_extent.height;
+    rt->uniform_extent=extent;
     for (uint32_t i = 0; i < rt->draw_count; i++) {
         Draw *draw = &rt->draws[i];
         if (!draw->ready) continue;
         uint16_t target = rt->variants[draw->variant].target_offset;
-        if (target != 0xFFFF && target + 4 <= draw->uniforms.size) {
+        if (resized && target != 0xFFFF && target + 4 <= draw->uniforms.size) {
             uint16_t size[2] = { extent.width, extent.height };
             memcpy((uint8_t *)draw->uniforms.mapped + target, size, sizeof(size));
         }
@@ -1629,7 +1709,6 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
     }
     VkViewport viewport = { origin.x, origin.y, (float)extent.width, (float)extent.height, 0, 1 };
     VkRect2D scissor = { origin, extent };
-    uint8_t push[256];
     VkDeviceSize zero = 0;
     uint32_t order[rt->draw_count + 1], count = 0;
     float distances[rt->draw_count + 1];
@@ -1688,10 +1767,9 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
                 continue;
             }
         }else if(bake)continue;
-        fill_push(rt, draw, variant, push,eye);
         VkPipeline pipeline=bake && rt->tile_hdr?variant->bake_pipeline:variant->pipeline;
         if(bound!=pipeline){bound=pipeline;vkCmdBindPipeline(rt->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,bound);}
-        vkCmdPushConstants(rt->cmd, rt->scene_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, rt->push_bytes, push);
+        vkCmdPushConstants(rt->cmd, rt->scene_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, rt->push_bytes, draw->push[eye]);
         vkCmdBindVertexBuffers(rt->cmd, 0, 1, &draw->vertex.buffer, &zero);
         vkCmdBindIndexBuffer(rt->cmd, draw->index.buffer, 0, VK_INDEX_TYPE_UINT16);
         vkCmdDrawIndexed(rt->cmd, draw->index_count, 1, 0, 0, 0);
