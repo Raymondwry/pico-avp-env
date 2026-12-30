@@ -1,4 +1,4 @@
-import json,re,subprocess,tempfile
+import json
 from pathlib import Path
 data=json.loads(Path('materials.json').read_text())
 from materials import modern
@@ -37,39 +37,4 @@ for key,counts in [('Ibis',[10631,13248]),('Jellyfish',[8928,10655])]:
  graphs=data[key]['graphs']
  assert len(graphs)==24 and [sum(g[x] for g in graphs.values()) for x in ('nodes','edges')]==counts
 assert sum(g.get('enabled',False) for g in data['Ibis']['graphs'].values())==13
-java=Path('SourceMaterials.java').read_text()
-assert java.count('return new float[]')==86
-glsl=re.search(r'GLSL=(".*");',java)[1]
-src=Path('Desert.java').read_text().split('v.shader(GL_FRAGMENT_SHADER,')[1].split('"));')[0]+'"'
-shader=''.join(json.loads(s) for s in re.findall(r'"[^"]*"',src.replace('SourceMaterials.GLSL',glsl)))
-with tempfile.NamedTemporaryFile(suffix='.frag',mode='w') as f:
- f.write(shader);f.flush()
- subprocess.run(['glslangValidator',f.name],check=True)
-print('material totals, graph counts, ADR bindings and GLSL ES compilation passed')
-src=Path('detail/ViewXR.java').read_text().split('shader(GL_FRAGMENT_SHADER,')[1].split('"));')[0]+'"'
-shader=''.join(json.loads(s) for s in re.findall(r'"[^"]*"',src))
-with tempfile.NamedTemporaryFile(suffix='.frag',mode='w') as f:
- f.write(shader);f.flush()
- subprocess.run(['glslangValidator',f.name],check=True)
-for key,values in re.findall(r'case "(\w+)(?:Day|Night)":return new float\[\]\{(.*?)\}',Path('SurfaceData.java').read_text()):
- vals=values.split(',')
- assert len(vals)==32
- for index in vals[:3]+vals[-1:]:
-  assert Path('assets/geo',key,index[:-1]+'.ktx').is_file()
-print('Water GLSL and texture bindings passed')
-audit=json.loads(Path('surface-audit.json').read_text())
-assert len(audit)==11
-assert sum(s['hemisphere'] for s in audit.values())==6
-assert sum(bool(s['water']) for s in audit.values())==3
-for key,scene in audit.items():
- directory=Path('assets/geo')/key
- seen=set()
- for row,part in zip((directory/'parts.txt').read_text().splitlines(),scene['parts']):
-  i,j,mode=map(int,row.split())
-  assert i==part['texture']
-  if mode==0 and any('opaque' in f for f in part['families']):assert part['mode']==0
-  suffix='.dome' if mode==2 and i in seen else '.horizon' if mode==9 else '.edge' if part['mode']==7 and i in seen else ''
-  geo=directory if key!='Jaguar' else Path('assets/desert')
-  assert (geo/(str(i)+suffix)).is_file(),(key,i,suffix)
-  seen.add(i)
-print('Checked all scene policies and mesh paths')
+print('material totals and graph counts passed')

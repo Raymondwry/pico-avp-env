@@ -182,6 +182,5 @@ def generate(data):
   if all(Path(f'assets/geo/Jellyfish/{v}.ktx').exists() for v in (base,light,normal)):
    lines.append(f' case {base}:return new int[]{{{light},{normal}}};')
  lines+=[' default:return null;}}','}']
- Path('SourceMaterials.java').write_text('\n'.join(lines)+'\n')
  Path('night_exposure.json').write_text(json.dumps(night_exposure,sort_keys=True))
 if __name__=='__main__':generate(data)

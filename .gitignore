@@ -57,11 +57,6 @@
 *.zip
 **/log
 /viewer/classes/
-/viewer/gles/qa/
-/viewer/gles/qa12/
-/viewer/detail/
-/viewer/*.java.v*
-/viewer/Home.previous
 /viewer/scene_rk
 /viewer/vk26/query
 /viewer/vk26/qa/classes/

@@ -5,8 +5,6 @@ from pathlib import Path
 for scene in Path('assets/maps').iterdir():
  name=scene.name
  source=Path('reference/far/gallery16')/f'{name}false0.png'
- # The gallery's island silhouette has a gap; use the intact beach view.
- if name=='Beluga':source=Path('gles/qa/files/Belugafalse0.png')
  if not source.is_file():continue
  with Image.open(source) as img:
   frame=img.convert('RGB')

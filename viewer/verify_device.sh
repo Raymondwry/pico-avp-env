@@ -5,8 +5,7 @@ cd "$(dirname "$0")"
 adb=../platform-tools/adb
 shots=$(mktemp -d)
 echo "Screenshots: $shots"
-package=local.pico.horizon
-if [ "${1:-}" = --vulkan ]; then package=local.pico.horizon.vulkan; shift; fi
+package=local.pico.horizon.vulkan
 "$adb" shell dumpsys package "$package" | grep versionCode
 if [ "$#" = 0 ]; then
  set -- Starfish/Day Starfish/Night Jellyfish/Sky

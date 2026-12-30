@@ -25,10 +25,3 @@ def light_range(f,a):
  return statistics.median(values),values[int(.99*len(values))]
 def median_light(f,a):return light_range(f,a)[0]
 
-if __name__=='__main__':
- stats={}
- for k,i,j,v in re.findall(r'case "(\w+)/(\d+)/(\d+)":return new float\[\]\{(.*?)\}',Path('SourceMaterials.java').read_text()):
-  a=[float(x[:-1]) for x in v.split(',')]
-  y=median_light(Path(f'assets/geo/{k}/{j}.ktx'),a)*a[6]
-  stats.setdefault(k,[]).append(round(y,5))
- for k,v in stats.items():print(k,v)

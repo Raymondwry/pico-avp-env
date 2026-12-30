@@ -1,16 +1,14 @@
 set -eu
 cd "$(dirname "$0")"
-case "${1:-gles}" in
- gles) exec sh ./build_gles.sh Horizon.apk ;;
+case "${1:-vulkan}" in
  vulkan) ;;
- *) echo "usage: sh build.sh [gles|vulkan]" >&2; exit 2 ;;
+ *) echo "usage: sh build.sh [vulkan]" >&2; exit 2 ;;
 esac
 . ./compile.sh
 export PATH=$JAVA_HOME/bin:$PWD/../sdk/android-15:$PATH
 android=$PWD/../sdk/android-35/android.jar
 mkdir -p classes
 python3 materials.py
-python3 surfaces.py
 python3 pack.py >/dev/null
 python3 graph_compile.py
 (cd reference && python3 specialize.py)
