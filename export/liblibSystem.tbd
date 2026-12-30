@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-xros ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ arm64-xros ]
+    symbols: [ _open, _read, _lseek, ___error, _getpid, _opendir, _readdir, _closedir, _lstat, _snprintf, _signal, ___snprintf_chk, ___vsnprintf_chk, _bzero, _memset, _write, _vsnprintf, _close, _connect, _dprintf, _socket, _strcasestr, ___stack_chk_fail, ___stack_chk_guard, dyld_stub_binder ]
+...

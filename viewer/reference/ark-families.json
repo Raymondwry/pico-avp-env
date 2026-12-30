@@ -1,0 +1,14 @@
+{
+  "ark_base_opaque_singlesided": 138,
+  "ark_base_transparent_singlesided": 66,
+  "ark_treeAnimated_transparent_singlesided_nodepthtest": 22,
+  "ark_waterPlane": 21,
+  "ark_waterBlend": 21,
+  "ark_skydomeAnimated_singlesided": 10,
+  "ark_vegetationCard_transparent_singlesided": 8,
+  "ark_treeAnimated_transparent_singlesided": 5,
+  "ark_base_transparent_singlesided_additive_blend": 4,
+  "ark_rain_transparent": 4,
+  "ark_vegetationCard_opaque_singlesided": 2,
+  "ark_vegetationAnimated_transparent_singlesided": 1
+}

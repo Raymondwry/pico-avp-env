@@ -1,0 +1,916 @@
+{
+ "Beluga": {
+  "hemisphere": false,
+  "water": [
+   -1.39999997615814,
+   0
+  ],
+  "parts": [
+   {
+    "texture": 16,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 19,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 21,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 23,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 0,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided",
+     "ark_waterBlend"
+    ]
+   },
+   {
+    "texture": 35,
+    "source": 1,
+    "mode": 10,
+    "families": [
+     "ark_treeAnimated_transparent_singlesided_nodepthtest"
+    ]
+   },
+   {
+    "texture": 48,
+    "source": 1,
+    "mode": 10,
+    "families": [
+     "ark_vegetationCard_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 29,
+    "source": 8,
+    "mode": 8,
+    "families": [
+     "ark_base_opaque_singlesided",
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 29,
+    "source": 7,
+    "mode": 7,
+    "families": [
+     "ark_base_opaque_singlesided",
+     "ark_base_transparent_singlesided"
+    ]
+   }
+  ]
+ },
+ "Hippo": {
+  "hemisphere": true,
+  "water": null,
+  "parts": [
+   {
+    "texture": 33,
+    "source": 2,
+    "mode": 2,
+    "families": []
+   },
+   {
+    "texture": 3,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 5,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 7,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 9,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 11,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 13,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 15,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 1,
+    "source": 1,
+    "mode": 8,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 26,
+    "source": 1,
+    "mode": 10,
+    "families": [
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 0,
+    "source": 3,
+    "mode": 3,
+    "families": [
+     "ark_base_transparent_singlesided_additive_blend"
+    ]
+   },
+   {
+    "texture": 29,
+    "source": 4,
+    "mode": 4,
+    "families": []
+   }
+  ]
+ },
+ "Ibis": {
+  "hemisphere": false,
+  "water": null,
+  "parts": [
+   {
+    "texture": 58,
+    "source": 2,
+    "mode": 2,
+    "families": [
+     "unlit_opaque_staticsky"
+    ]
+   },
+   {
+    "texture": 45,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "unlit_opaque_terrain_L1_L2",
+     "unlit_opaque_terrain_L1_L2_lightSpill"
+    ]
+   },
+   {
+    "texture": 48,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "unlit_opaque_terrain_L0_square3"
+    ]
+   },
+   {
+    "texture": 50,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "unlit_opaque_terrain_L0_square2"
+    ]
+   },
+   {
+    "texture": 52,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "unlit_opaque_terrain_L0_square1"
+    ]
+   },
+   {
+    "texture": 54,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "unlit_opaque_terrain_L0_square0"
+    ]
+   },
+   {
+    "texture": 56,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "unlit_opaque_rocks"
+    ]
+   },
+   {
+    "texture": 3,
+    "source": 1,
+    "mode": 10,
+    "families": [
+     "unlit_transparent_heroTrees"
+    ]
+   },
+   {
+    "texture": 32,
+    "source": 1,
+    "mode": 10,
+    "families": [
+     "unlit_transparent_plants"
+    ]
+   },
+   {
+    "texture": 43,
+    "source": 6,
+    "mode": 6,
+    "families": [
+     "unlit_opaque_mountain",
+     "unlit_transparent_mountains"
+    ]
+   },
+   {
+    "texture": 41,
+    "source": 6,
+    "mode": 7,
+    "families": [
+     "unlit_transparent_riverRocks"
+    ]
+   }
+  ]
+ },
+ "Jaguar": {
+  "hemisphere": true,
+  "water": null,
+  "parts": [
+   {
+    "texture": 18,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 20,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 22,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 24,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 26,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 29,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 31,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 33,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 37,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 40,
+    "source": 1,
+    "mode": 10,
+    "families": [
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 43,
+    "source": 1,
+    "mode": 10,
+    "families": [
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 5,
+    "source": 1,
+    "mode": 1,
+    "families": [
+     "ark_base_opaque_singlesided",
+     "ark_treeAnimated_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 47,
+    "source": 7,
+    "mode": 7,
+    "families": [
+     "ark_base_transparent_singlesided"
+    ]
+   }
+  ]
+ },
+ "Jellyfish": {
+  "hemisphere": false,
+  "water": null,
+  "parts": [
+   {
+    "texture": 3,
+    "source": 2,
+    "mode": 2,
+    "families": []
+   },
+   {
+    "texture": 23,
+    "source": 0,
+    "mode": 0,
+    "families": []
+   },
+   {
+    "texture": 16,
+    "source": 0,
+    "mode": 0,
+    "families": []
+   }
+  ]
+ },
+ "Lobster": {
+  "hemisphere": true,
+  "water": [
+   -1.52199995517731,
+   1
+  ],
+  "parts": [
+   {
+    "texture": 0,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 2,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 12,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 4,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided",
+     "ark_waterBlend",
+     "ark_waterPlane"
+    ]
+   },
+   {
+    "texture": 10,
+    "source": 8,
+    "mode": 8,
+    "families": [
+     "ark_base_opaque_singlesided",
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 12,
+    "source": 9,
+    "mode": 9,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 10,
+    "source": 7,
+    "mode": 7,
+    "families": [
+     "ark_base_opaque_singlesided",
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 24,
+    "source": 7,
+    "mode": 7,
+    "families": [
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 21,
+    "source": 7,
+    "mode": 7,
+    "families": [
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 14,
+    "source": 7,
+    "mode": 7,
+    "families": [
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 16,
+    "source": 7,
+    "mode": 7,
+    "families": [
+     "ark_base_transparent_singlesided"
+    ]
+   }
+  ]
+ },
+ "Mole": {
+  "hemisphere": true,
+  "water": [
+   -1.79280698299408,
+   0
+  ],
+  "parts": [
+   {
+    "texture": 26,
+    "source": 2,
+    "mode": 2,
+    "families": []
+   },
+   {
+    "texture": 8,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided",
+     "ark_waterBlend"
+    ]
+   },
+   {
+    "texture": 10,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 12,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 14,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 16,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 6,
+    "source": 1,
+    "mode": 10,
+    "families": [
+     "ark_base_transparent_singlesided",
+     "ark_treeAnimated_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 0,
+    "source": 1,
+    "mode": 1,
+    "families": [
+     "ark_base_opaque_singlesided",
+     "ark_base_transparent_singlesided",
+     "ark_vegetationCard_opaque_singlesided",
+     "ark_vegetationCard_transparent_singlesided"
+    ]
+   }
+  ]
+ },
+ "Moose": {
+  "hemisphere": false,
+  "water": null,
+  "parts": [
+   {
+    "texture": 0,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 2,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 4,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 6,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 8,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 12,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 15,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 17,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 19,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 24,
+    "source": 3,
+    "mode": 3,
+    "families": [
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 21,
+    "source": 4,
+    "mode": 4,
+    "families": [
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 19,
+    "source": 2,
+    "mode": 2,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   }
+  ]
+ },
+ "Starfish": {
+  "hemisphere": false,
+  "water": null,
+  "parts": [
+   {
+    "texture": 1,
+    "source": 0,
+    "mode": 0,
+    "families": []
+   }
+  ]
+ },
+ "Wolf": {
+  "hemisphere": true,
+  "water": null,
+  "parts": [
+   {
+    "texture": 42,
+    "source": 2,
+    "mode": 2,
+    "families": []
+   },
+   {
+    "texture": 2,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 7,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 9,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 11,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 13,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 17,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 20,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 23,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 25,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 27,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 29,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 32,
+    "source": 1,
+    "mode": 10,
+    "families": [
+     "ark_base_transparent_singlesided",
+     "ark_vegetationCard_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 35,
+    "source": 1,
+    "mode": 10,
+    "families": [
+     "ark_vegetationAnimated_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 0,
+    "source": 3,
+    "mode": 3,
+    "families": [
+     "ark_base_transparent_singlesided"
+    ]
+   }
+  ]
+ },
+ "Yak": {
+  "hemisphere": true,
+  "water": null,
+  "parts": [
+   {
+    "texture": 25,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 30,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 32,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 34,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 36,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 38,
+    "source": 0,
+    "mode": 0,
+    "families": [
+     "ark_base_opaque_singlesided"
+    ]
+   },
+   {
+    "texture": 5,
+    "source": 0,
+    "mode": 7,
+    "families": [
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 7,
+    "source": 1,
+    "mode": 10,
+    "families": [
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 3,
+    "source": 1,
+    "mode": 1,
+    "families": [
+     "ark_base_opaque_singlesided",
+     "ark_base_transparent_singlesided"
+    ]
+   },
+   {
+    "texture": 44,
+    "source": 4,
+    "mode": 4,
+    "families": []
+   }
+  ]
+ }
+}

@@ -1,0 +1,438 @@
+{
+  "kind": "render",
+  "profile": "a9931d6f838373c6b58f13e0bdfc1a519a8ba4955a0e81be1b37ea869d3e2a1e",
+  "stages": [
+    {
+      "stage": "vert",
+      "spirv": "/Users/wangruiyang/Desktop/pico/viewer/reference/native15/ark_skyBoxBlur.vert.spv",
+      "entry_point": "main",
+      "specialization": {
+        "constants": []
+      },
+      "required_subgroup_size": null,
+      "stage_flags": 0,
+      "precision_notes": [
+        "DeviceDenormals",
+        "FastMathRewrites",
+        "NativeNanEncoding"
+      ]
+    },
+    {
+      "stage": "frag",
+      "spirv": "/Users/wangruiyang/Desktop/pico/viewer/reference/native15/ark_skyBoxBlur.frag.spv",
+      "entry_point": "main",
+      "specialization": {
+        "constants": []
+      },
+      "required_subgroup_size": null,
+      "stage_flags": 0,
+      "precision_notes": [
+        "DeviceNanEncoding",
+        "HalfTexelConversion",
+        "SrgbTexelDecode",
+        "DeviceColorConversion",
+        "DeviceInterpolation",
+        "HalfOutputFastMathBlend",
+        "DeviceSampling",
+        "NativeHalfConversion",
+        "DeviceHalfDenormals"
+      ]
+    }
+  ],
+  "layout": {
+    "sets": [
+      {
+        "set": 0,
+        "bindings": [],
+        "flags": 0
+      },
+      {
+        "set": 1,
+        "bindings": [
+          {
+            "binding": 0,
+            "ty": 2,
+            "count": 65536,
+            "stages": 2147483647,
+            "source": "IdentityArray",
+            "flags": 7
+          },
+          {
+            "binding": 1,
+            "ty": 3,
+            "count": 65536,
+            "stages": 2147483647,
+            "source": "IdentityArray",
+            "flags": 7
+          },
+          {
+            "binding": 2,
+            "ty": 0,
+            "count": 4000,
+            "stages": 2147483647,
+            "source": "IdentityArray",
+            "flags": 7
+          },
+          {
+            "binding": 3,
+            "ty": 0,
+            "count": 4000,
+            "stages": 2147483647,
+            "source": "IdentityArray",
+            "flags": 7
+          },
+          {
+            "binding": 4,
+            "ty": 0,
+            "count": 4000,
+            "stages": 2147483647,
+            "source": "IdentityArray",
+            "flags": 7
+          },
+          {
+            "binding": 5,
+            "ty": 4,
+            "count": 65536,
+            "stages": 2147483647,
+            "source": "IdentityArray",
+            "flags": 7
+          },
+          {
+            "binding": 6,
+            "ty": 5,
+            "count": 65536,
+            "stages": 2147483647,
+            "source": "IdentityArray",
+            "flags": 7
+          }
+        ],
+        "flags": 2
+      }
+    ],
+    "push_constants": [
+      {
+        "stages": 1,
+        "offset": 0,
+        "size": 56
+      },
+      {
+        "stages": 16,
+        "offset": 56,
+        "size": 40
+      }
+    ]
+  },
+  "interface": {
+    "slots": [
+      [
+        {
+          "stage": "Vertex",
+          "class": "Buffer",
+          "index": 1
+        },
+        {
+          "Buffer": {
+            "access": {
+              "read": true,
+              "write": false
+            },
+            "window": {
+              "Bounded": {
+                "start": 0,
+                "len": 176
+              }
+            },
+            "form": "Psb",
+            "kind": "Buffer"
+          }
+        }
+      ],
+      [
+        {
+          "stage": "Vertex",
+          "class": "Buffer",
+          "index": 2
+        },
+        {
+          "Buffer": {
+            "access": {
+              "read": true,
+              "write": false
+            },
+            "window": {
+              "Bounded": {
+                "start": 64,
+                "len": 44
+              }
+            },
+            "form": "Psb",
+            "kind": "Buffer"
+          }
+        }
+      ],
+      [
+        {
+          "stage": "Fragment",
+          "class": "Texture",
+          "index": 0
+        },
+        {
+          "Texture": {
+            "texture_type": "Cube",
+            "sampled_type": "Float",
+            "depth_compare": false,
+            "access": {
+              "sample": true,
+              "read": false,
+              "write": false
+            },
+            "storage": false,
+            "declared_format": false,
+            "rows": false
+          }
+        }
+      ]
+    ],
+    "push": [
+      {
+        "stage": "Vertex",
+        "fields": [
+          {
+            "field": {
+              "SlotGuestBase": {
+                "stage": "Vertex",
+                "class": "Buffer",
+                "index": 1
+              }
+            },
+            "loc": {
+              "Push": {
+                "offset": 0
+              }
+            },
+            "size": 8
+          },
+          {
+            "field": {
+              "SlotGuestBase": {
+                "stage": "Vertex",
+                "class": "Buffer",
+                "index": 2
+              }
+            },
+            "loc": {
+              "Push": {
+                "offset": 8
+              }
+            },
+            "size": 8
+          },
+          {
+            "field": "ZeroAddress",
+            "loc": {
+              "Push": {
+                "offset": 16
+              }
+            },
+            "size": 8
+          },
+          {
+            "field": {
+              "SlotBounds": {
+                "stage": "Vertex",
+                "class": "Buffer",
+                "index": 1
+              }
+            },
+            "loc": {
+              "Push": {
+                "offset": 48
+              }
+            },
+            "size": 8
+          }
+        ],
+        "push_range": [
+          0,
+          56
+        ],
+        "argument_table_size": 0,
+        "tail_word": null
+      },
+      {
+        "stage": "Fragment",
+        "fields": [
+          {
+            "field": {
+              "SlotGuestBase": {
+                "stage": "Fragment",
+                "class": "Texture",
+                "index": 0
+              }
+            },
+            "loc": {
+              "Push": {
+                "offset": 56
+              }
+            },
+            "size": 8
+          },
+          {
+            "field": {
+              "ConstexprSampler": {
+                "sampler": {
+                  "Constexpr": [
+                    34901797601036946,
+                    0
+                  ]
+                },
+                "compare": false,
+                "integer": false
+              }
+            },
+            "loc": {
+              "Push": {
+                "offset": 64
+              }
+            },
+            "size": 4
+          }
+        ],
+        "push_range": [
+          56,
+          40
+        ],
+        "argument_table_size": 0,
+        "tail_word": 92
+      }
+    ],
+    "reaches_command_buffers": false,
+    "texture_writing_stages": [],
+    "reads_unbound_resources": false,
+    "unbound_reading_stages": [],
+    "writes_unbound_resources": false,
+    "unbound_storage_textures": false,
+    "reaches_unbound_handles": false,
+    "writes_memory": false,
+    "numbered_samplers": [
+      [
+        "Vertex",
+        []
+      ],
+      [
+        "Fragment",
+        [
+          {
+            "Constexpr": [
+              34901797601036946,
+              0
+            ]
+          }
+        ]
+      ]
+    ],
+    "stage_in": [],
+    "handle_float_images": false,
+    "handle_float_writes": false,
+    "handle_texel_reads": false
+  },
+  "dependencies": [
+    {
+      "fact": {
+        "AddressAlignment": {
+          "slot": {
+            "stage": "Vertex",
+            "class": "Buffer",
+            "index": 1
+          },
+          "align": 16
+        }
+      }
+    },
+    {
+      "fact": {
+        "AddressAlignment": {
+          "slot": {
+            "stage": "Vertex",
+            "class": "Buffer",
+            "index": 2
+          },
+          "align": 16
+        }
+      }
+    }
+  ],
+  "vertex_input": {
+    "bindings": [
+      {
+        "binding": 0,
+        "buffer_index": 30,
+        "input_rate": 0,
+        "divisor": 1,
+        "stride": {
+          "Static": 12
+        }
+      }
+    ],
+    "attributes": [
+      {
+        "location": 0,
+        "binding": 0,
+        "format": 106,
+        "offset": 0
+      }
+    ],
+    "pulled": []
+  },
+  "graphics": {
+    "topology": 3,
+    "color_attachments": [
+      {
+        "format": 44,
+        "write_mask": 15,
+        "blend": null
+      }
+    ],
+    "depth_format": 126,
+    "stencil_format": null,
+    "rasterization_samples": 1,
+    "alpha_to_coverage": false,
+    "alpha_to_one": false,
+    "rotated_blend_color": false,
+    "rasterizer_discard": false,
+    "dynamic_states": [
+      0,
+      1,
+      3,
+      4,
+      6,
+      7,
+      8,
+      1000267002,
+      1000377004,
+      1000267000,
+      1000267001,
+      1000267006,
+      1000267007,
+      1000267008,
+      1000267010,
+      1000267011
+    ],
+    "max_vertex_amplification_count": 1,
+    "declares_layer": false,
+    "tessellation": null,
+    "vertex_writes_memory": false,
+    "writes_viewport_index": false,
+    "writes_point_size": false,
+    "reads_barycentric_coord": false,
+    "reads_flat_input": false,
+    "reads_primitive_id": false,
+    "interpolates_at_sample": false,
+    "fragment_writes_memory": false,
+    "color_outputs": 1,
+    "sample_mask": null,
+    "logic_op": null,
+    "max_total_threads_per_object_threadgroup": null,
+    "max_total_threads_per_mesh_threadgroup": null
+  }
+}

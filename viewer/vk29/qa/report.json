@@ -1,0 +1,101 @@
+{
+  "Hippo/Night": {
+    "samples": 13,
+    "vrs": true,
+    "capture": [
+      3840,
+      3552
+    ],
+    "fps": 77.3,
+    "scale": 1.0,
+    "load": 1.04
+  },
+  "Ibis/Sky": {
+    "samples": 13,
+    "vrs": true,
+    "capture": [
+      3840,
+      3552
+    ],
+    "fps": 64.2,
+    "scale": 1.0,
+    "load": 1.26
+  },
+  "Jaguar/Sky": {
+    "samples": 12,
+    "vrs": true,
+    "capture": [
+      3840,
+      3552
+    ],
+    "fps": 65.3,
+    "scale": 1.0,
+    "load": 1.25
+  },
+  "Beluga/Sky": {
+    "samples": 7,
+    "vrs": true,
+    "capture": [
+      3840,
+      3552
+    ],
+    "fps": 35.1,
+    "scale": 1.0,
+    "load": 2.37
+  },
+  "Lobster/Night": {
+    "samples": 13,
+    "vrs": true,
+    "capture": [
+      3840,
+      3552
+    ],
+    "fps": 58.8,
+    "scale": 1.0,
+    "load": 1.4
+  },
+  "Moose/Sky": {
+    "samples": 13,
+    "vrs": true,
+    "capture": [
+      3840,
+      3552
+    ],
+    "fps": 78.6,
+    "scale": 1.0,
+    "load": 1.03
+  },
+  "Mole/Sky": {
+    "samples": 12,
+    "vrs": true,
+    "capture": [
+      3840,
+      3552
+    ],
+    "fps": 56.0,
+    "scale": 1.0,
+    "load": 1.45
+  },
+  "Wolf/Sky": {
+    "samples": 15,
+    "vrs": true,
+    "capture": [
+      3840,
+      3552
+    ],
+    "fps": 83.5,
+    "scale": 1.0,
+    "load": 1.02
+  },
+  "Yak/Sky": {
+    "samples": 12,
+    "vrs": true,
+    "capture": [
+      3840,
+      3552
+    ],
+    "fps": 54.3,
+    "scale": 1.0,
+    "load": 1.42
+  }
+}

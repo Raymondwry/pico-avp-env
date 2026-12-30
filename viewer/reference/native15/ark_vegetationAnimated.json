@@ -1,0 +1,46 @@
+{
+  "layouts": {
+    "30": {
+      "stride": 76,
+      "step_function": "PerVertex",
+      "step_rate": 1
+    }
+  },
+  "attributes": {
+    "0": {
+      "format": "Float4",
+      "offset": 0,
+      "buffer_index": 30
+    },
+    "1": {
+      "format": "Float3",
+      "offset": 16,
+      "buffer_index": 30
+    },
+    "2": {
+      "format": "Float2",
+      "offset": 28,
+      "buffer_index": 30
+    },
+    "3": {
+      "format": "Float2",
+      "offset": 36,
+      "buffer_index": 30
+    },
+    "4": {
+      "format": "Float3",
+      "offset": 44,
+      "buffer_index": 30
+    },
+    "5": {
+      "format": "Float3",
+      "offset": 56,
+      "buffer_index": 30
+    },
+    "6": {
+      "format": "Float2",
+      "offset": 68,
+      "buffer_index": 30
+    }
+  }
+}

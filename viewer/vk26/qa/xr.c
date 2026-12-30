@@ -1,0 +1,407 @@
+#include <jni.h>
+#define XR_USE_PLATFORM_ANDROID
+#define XR_USE_GRAPHICS_API_VULKAN
+#include "vulkan.h"
+#include <openxr/openxr_platform.h>
+#include "vk_rt.h"
+#include <math.h>
+#include <time.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern int usleep(unsigned);
+extern int __android_log_print(int, const char *, const char *, ...);
+
+static int streq(const char *a, const char *b) { int i = 0; while (a[i] && a[i] == b[i]) i++; return !a[i] && !b[i]; }
+#define CHECK(x) do { XrResult err = (x); if (err < 0) { __android_log_print(6, "Horizon", "line %d result %d", __LINE__, err); goto end; } } while (0)
+
+static void quat_view(float *m, float x, float y, float z, float w, float px, float py, float pz) {
+    float xx = x * x, yy = y * y, zz = z * z;
+    float xy = x * y, xz = x * z, yz = y * z;
+    float wx = w * x, wy = w * y, wz = w * z;
+    float r00 = 1 - 2 * (yy + zz), r01 = 2 * (xy - wz), r02 = 2 * (xz + wy);
+    float r10 = 2 * (xy + wz), r11 = 1 - 2 * (xx + zz), r12 = 2 * (yz - wx);
+    float r20 = 2 * (xz - wy), r21 = 2 * (yz + wx), r22 = 1 - 2 * (xx + yy);
+    memset(m, 0, 64);
+    m[0] = r00; m[4] = r10; m[8] = r20;
+    m[1] = r01; m[5] = r11; m[9] = r21;
+    m[2] = r02; m[6] = r12; m[10] = r22;
+    m[12] = -(r00 * px + r10 * py + r20 * pz);
+    m[13] = -(r01 * px + r11 * py + r21 * pz);
+    m[14] = -(r02 * px + r12 * py + r22 * pz);
+    m[15] = 1;
+}
+
+static void projection(float *m, float left, float right, float down, float up, float far) {
+    float l = tanf(left), r = tanf(right), d = tanf(down), u = tanf(up);
+    float near = 0.05f;
+    if (far < 4000.0f) far = 4000.0f;
+    memset(m, 0, 64);
+    m[0] = 2.0f / (r - l);
+    m[5] = -2.0f / (u - d);
+    m[8] = (r + l) / (r - l);
+    m[9] = -(u + d) / (u - d);
+    m[10] = far / (near - far);
+    m[11] = -1.0f;
+    m[14] = (far * near) / (near - far);
+}
+
+static void mul(float *o, const float *a, const float *b) {
+    float r[16];
+    for (int c = 0; c < 4; c++) for (int row = 0; row < 4; row++) {
+        r[c * 4 + row] = a[row] * b[c * 4] + a[4 + row] * b[c * 4 + 1] + a[8 + row] * b[c * 4 + 2] + a[12 + row] * b[c * 4 + 3];
+    }
+    memcpy(o, r, 64);
+}
+
+static uint32_t split_exts(char *text, const char **out, uint32_t cap) {
+    uint32_t count = 0;
+    char *cursor = text;
+    while (*cursor && count < cap) {
+        while (*cursor == ' ') cursor++;
+        if (!*cursor) break;
+        out[count++] = cursor;
+        while (*cursor && *cursor != ' ') cursor++;
+        if (*cursor) *cursor++ = 0;
+    }
+    return count;
+}
+
+#include "gaze.h"
+JNIEXPORT jint JNICALL Java_local_pico_horizon_ViewXR_render(JNIEnv *e, jobject obj) {
+    Gaze gaze={0}; int tracked=0;
+    XrInstance inst = 0;
+    XrSession sess = 0;
+    int result = -1;
+    VkInstance vk_instance = VK_NULL_HANDLE;
+    VkDevice vk_device = VK_NULL_HANDLE;
+    VkRuntime *runtime = NULL;
+    JavaVM *vm;
+    (*e)->GetJavaVM(e, &vm);
+    jclass cls = (*e)->GetObjectClass(e, obj);
+    jfieldID stop = (*e)->GetFieldID(e, cls, "stop", "Z");
+    jfieldID mixed_field = (*e)->GetFieldID(e, cls, "mixed", "Z");
+    jfieldID target_field = (*e)->GetFieldID(e, cls, "target", "F");
+    jfieldID night_field = (*e)->GetFieldID(e, cls, "night", "Z");
+    jfieldID scene_field = (*e)->GetFieldID(e, cls, "scene", "Ljava/lang/String;");
+    jstring scene_str = (jstring)(*e)->GetObjectField(e, obj, scene_field);
+    const char *scene = (*e)->GetStringUTFChars(e, scene_str, 0);
+    int night = (*e)->GetBooleanField(e, obj, night_field);
+    jobject assets = (*e)->CallObjectMethod(e, obj, (*e)->GetMethodID(e, cls, "renderAssets", "()Landroid/content/res/AssetManager;"));
+
+    PFN_xrInitializeLoaderKHR init;
+    CHECK(xrGetInstanceProcAddr(0, "xrInitializeLoaderKHR", (PFN_xrVoidFunction *)&init));
+    XrLoaderInitInfoAndroidKHR loader = { XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR, 0, vm, obj };
+    CHECK(init((void *)&loader));
+    XrInstanceCreateInfoAndroidKHR android = { XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR, 0, vm, obj };
+    const char *opt[] = { "XR_FB_passthrough", "XR_FB_composition_layer_settings", "XR_FB_color_space", "XR_EXT_performance_settings" };
+    const char *ext[8] = { "XR_KHR_android_create_instance", "XR_KHR_vulkan_enable" };
+    uint32_t extCount = 2;
+    int hasPass = 0, hasLayerSettings = 0, hasColorSpace = 0, hasPerf = 0;
+    XrExtensionProperties props[512] = {0};
+    uint32_t ne = 0;
+    for (int i = 0; i < 512; i++) props[i].type = XR_TYPE_EXTENSION_PROPERTIES;
+    if (xrEnumerateInstanceExtensionProperties(0, 512, &ne, props) == 0) {
+        for (unsigned i = 0; i < ne; i++) {
+            char *a = props[i].extensionName;
+            if(!tracked&&streq(a,XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME)){tracked=1;ext[extCount++]=a;}
+            if (streq(a, opt[0]) && !hasPass) {
+                jclass build = (*e)->FindClass(e, "android/os/Build");
+                jstring model = (*e)->GetStaticObjectField(e, build, (*e)->GetStaticFieldID(e, build, "DEVICE", "Ljava/lang/String;"));
+                const char *device = (*e)->GetStringUTFChars(e, model, 0);
+                if (!streq(device, "swan")) { hasPass = 1; ext[extCount++] = opt[0]; }
+                (*e)->ReleaseStringUTFChars(e, model, device);
+            }
+            if (streq(a, opt[1]) && !hasLayerSettings) { hasLayerSettings = 1; ext[extCount++] = opt[1]; }
+            if (streq(a, opt[2]) && !hasColorSpace) { hasColorSpace = 1; ext[extCount++] = opt[2]; }
+            if (streq(a, opt[3]) && !hasPerf) { hasPerf = 1; ext[extCount++] = opt[3]; }
+        }
+    }
+    XrInstanceCreateInfo ci = { XR_TYPE_INSTANCE_CREATE_INFO, &android, 0, { "Horizon", 1, "Horizon", 1, XR_MAKE_VERSION(1, 0, 0) }, 0, 0, extCount, ext };
+    if (xrCreateInstance(&ci, &inst) < 0) {
+        tracked=hasLayerSettings = hasColorSpace = hasPerf = 0;
+        ci.enabledExtensionCount = hasPass ? 3 : 2;
+        if (hasPass) ext[2] = opt[0];
+        if (xrCreateInstance(&ci, &inst) < 0) { hasPass = 0; ci.enabledExtensionCount = 2; CHECK(xrCreateInstance(&ci, &inst)); }
+    }
+    __android_log_print(4, "Horizon", "vulkan session pass=%d ss=%d color=%d perf=%d", hasPass, hasLayerSettings, hasColorSpace, hasPerf);
+    XrSystemGetInfo gi = { XR_TYPE_SYSTEM_GET_INFO, 0, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY };
+    XrSystemId sys;
+    CHECK(xrGetSystem(inst, &gi, &sys));
+
+    PFN_xrGetVulkanGraphicsRequirementsKHR req = 0;
+    PFN_xrGetVulkanInstanceExtensionsKHR inst_ext = 0;
+    PFN_xrGetVulkanDeviceExtensionsKHR dev_ext = 0;
+    PFN_xrGetVulkanGraphicsDeviceKHR get_gpu = 0;
+    CHECK(xrGetInstanceProcAddr(inst, "xrGetVulkanGraphicsRequirementsKHR", (PFN_xrVoidFunction *)&req));
+    CHECK(xrGetInstanceProcAddr(inst, "xrGetVulkanInstanceExtensionsKHR", (PFN_xrVoidFunction *)&inst_ext));
+    CHECK(xrGetInstanceProcAddr(inst, "xrGetVulkanDeviceExtensionsKHR", (PFN_xrVoidFunction *)&dev_ext));
+    CHECK(xrGetInstanceProcAddr(inst, "xrGetVulkanGraphicsDeviceKHR", (PFN_xrVoidFunction *)&get_gpu));
+    XrGraphicsRequirementsVulkanKHR gr = { XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR };
+    CHECK(req(inst, sys, &gr));
+    uint32_t inst_len = 0, dev_len = 0;
+    CHECK(inst_ext(inst, sys, 0, &inst_len, 0));
+    CHECK(dev_ext(inst, sys, 0, &dev_len, 0));
+    char *inst_text = calloc(inst_len + 1, 1);
+    char *dev_text = calloc(dev_len + 1, 1);
+    CHECK(inst_ext(inst, sys, inst_len, &inst_len, inst_text));
+    CHECK(dev_ext(inst, sys, dev_len, &dev_len, dev_text));
+    const char *inst_names[32];
+    const char *dev_names[32];
+    uint32_t inst_count = split_exts(inst_text, inst_names, 32);
+    uint32_t dev_count = split_exts(dev_text, dev_names, 32);
+    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2 };
+    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app, .enabledExtensionCount = inst_count, .ppEnabledExtensionNames = inst_names };
+    if (vkCreateInstance(&ici, NULL, &vk_instance) != VK_SUCCESS) { __android_log_print(6, "Horizon", "vkCreateInstance"); goto end; }
+    VkPhysicalDevice gpu = VK_NULL_HANDLE;
+    CHECK(get_gpu(inst, sys, vk_instance, &gpu));
+
+    VkPhysicalDeviceDescriptorIndexingFeatures indexing = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES };
+    VkPhysicalDeviceBufferDeviceAddressFeatures address = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, .pNext = &indexing };
+    VkPhysicalDeviceFeatures2 features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &address };
+    vkGetPhysicalDeviceFeatures2(gpu, &features);
+    VkPhysicalDeviceMultiviewFeatures multiview = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES };
+    VkPhysicalDeviceShaderFloat16Int8Features float16 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES };
+    VkPhysicalDeviceFeatures2 query = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &multiview };
+    multiview.pNext = &float16;
+    vkGetPhysicalDeviceFeatures2(gpu, &query);
+    if (!multiview.multiview || !features.features.shaderInt64 || !address.bufferDeviceAddress) { __android_log_print(6, "Horizon", "missing vulkan features"); goto end; }
+    features.features.shaderInt64 = VK_TRUE;
+    float16.shaderFloat16 = VK_TRUE;
+    address.bufferDeviceAddress = VK_TRUE;
+    indexing.runtimeDescriptorArray = VK_TRUE;
+    indexing.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+    indexing.descriptorBindingPartiallyBound = VK_TRUE;
+    indexing.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+    indexing.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR rate={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    query.pNext=&rate;
+    vkGetPhysicalDeviceFeatures2(gpu,&query);
+    VkPhysicalDeviceFragmentShadingRatePropertiesKHR rateProps={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR};
+    VkPhysicalDeviceProperties2 info2={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&rateProps};
+    vkGetPhysicalDeviceProperties2(gpu,&info2);
+    int rates=rate.attachmentFragmentShadingRate && dev_count<32 &&
+        rateProps.maxFragmentShadingRateAttachmentTexelSize.width>=16 && rateProps.maxFragmentShadingRateAttachmentTexelSize.height>=16 &&
+        rateProps.minFragmentShadingRateAttachmentTexelSize.width<=16 && rateProps.minFragmentShadingRateAttachmentTexelSize.height<=16;
+    if(rates)dev_names[dev_count++]=VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
+    rate.pipelineFragmentShadingRate=rate.primitiveFragmentShadingRate=0;
+    float16.pNext = rates?&rate:NULL;
+    __android_log_print(4,"Horizon","stereo batch rates=%d aniso=%d",rates,features.features.samplerAnisotropy);
+    multiview.multiview = VK_TRUE;
+    multiview.pNext = &float16;
+    indexing.pNext = &multiview;
+    address.pNext = &indexing;
+    features.pNext = &address;
+
+    uint32_t family_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &family_count, NULL);
+    VkQueueFamilyProperties *families = calloc(family_count, sizeof(*families));
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &family_count, families);
+    uint32_t family = 0;
+    for (uint32_t i = 0; i < family_count; i++) if (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { family = i; break; }
+    free(families);
+    float priority = 1.0f;
+    VkDeviceQueueCreateInfo qinfo = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority };
+    VkDeviceCreateInfo dinfo = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &features, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qinfo, .enabledExtensionCount = dev_count, .ppEnabledExtensionNames = dev_names };
+    if (vkCreateDevice(gpu, &dinfo, NULL, &vk_device) != VK_SUCCESS) { __android_log_print(6, "Horizon", "vkCreateDevice"); goto end; }
+    VkQueue queue;
+    vkGetDeviceQueue(vk_device, family, 0, &queue);
+
+    XrGraphicsBindingVulkanKHR binding = { XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR, 0, vk_instance, gpu, vk_device, family, 0 };
+    XrSessionCreateInfo sc = { XR_TYPE_SESSION_CREATE_INFO, &binding, 0, sys };
+    CHECK(xrCreateSession(inst, &sc, &sess));
+    if (hasColorSpace) {
+        PFN_xrSetColorSpaceFB setCS = 0;
+        xrGetInstanceProcAddr(inst, "xrSetColorSpaceFB", (PFN_xrVoidFunction *)&setCS);
+        if (setCS) {
+            XrResult cr = setCS(sess, XR_COLOR_SPACE_P3_FB);
+            if (cr < 0) cr = setCS(sess, XR_COLOR_SPACE_REC709_FB);
+            __android_log_print(4, "Horizon", "colorSpace res=%d", cr);
+        }
+    }
+    if (hasPerf) {
+        PFN_xrPerfSettingsSetPerformanceLevelEXT setPerf = 0;
+        xrGetInstanceProcAddr(inst, "xrPerfSettingsSetPerformanceLevelEXT", (PFN_xrVoidFunction *)&setPerf);
+        if (setPerf) {
+            XrResult r1 = setPerf(sess, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            XrResult r2 = setPerf(sess, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            __android_log_print(4, "Horizon", "perf cpu=%d gpu=%d", r1, r2);
+        }
+    }
+    XrSpace space;
+    XrReferenceSpaceCreateInfo rc = { XR_TYPE_REFERENCE_SPACE_CREATE_INFO, 0, XR_REFERENCE_SPACE_TYPE_LOCAL, { { 0, 0, 0, 1 } } };
+    CHECK(xrCreateReferenceSpace(sess, &rc, &space));
+    XrSwapchain swap[2];
+    XrSwapchainImageVulkanKHR imgs[2][8] = {0};
+    uint32_t count;
+    int64_t formats[256];
+    int64_t fmt = 0;
+    CHECK(xrEnumerateSwapchainFormats(sess, 0, &count, 0));
+    __android_log_print(4, "Horizon", "swapchain formats %u", count);
+    if (count > 256) goto end;
+    CHECK(xrEnumerateSwapchainFormats(sess, count, &count, formats));
+    for(uint32_t i=0;i<count;i++)if(formats[i]==43||formats[i]==50)__android_log_print(4,"Horizon","supports sRGB %lld",(long long)formats[i]);
+    int64_t prefer[] = { VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB };
+    for (int p = 0; p < 4 && !fmt; p++) for (uint32_t i = 0; i < count; i++) if (formats[i] == prefer[p]) fmt = prefer[p];
+    if (!fmt && count) fmt = formats[0];
+    __android_log_print(4, "Horizon", "chosen vk fmt %lld", (long long)fmt);
+    float gamma = (fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_R8G8B8A8_SRGB) ? 0.0f : 1.0f;
+    XrViewConfigurationView sizes[2] = { { XR_TYPE_VIEW_CONFIGURATION_VIEW }, { XR_TYPE_VIEW_CONFIGURATION_VIEW } };
+    CHECK(xrEnumerateViewConfigurationViews(inst, sys, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &count, sizes));
+    if (count != 2) goto end;
+    int width[2], height[2];
+    for (int eye = 0; eye < 2; eye++) {
+        __android_log_print(4,"Horizon","eye %d max %ux%u",eye,sizes[eye].maxImageRectWidth,sizes[eye].maxImageRectHeight);
+        width[eye] = sizes[eye].maxImageRectWidth>=3840?3840:sizes[eye].maxImageRectWidth;
+        height[eye] = sizes[eye].maxImageRectHeight>=3552?3552:sizes[eye].maxImageRectHeight;
+        __android_log_print(4, "Horizon", "eye %d %dx%d", eye, width[eye], height[eye]);
+    }
+    if (!vk_runtime_create(&runtime, gpu, vk_device, queue, family, (VkFormat)fmt,rates)) { __android_log_print(6, "Horizon", "vulkan runtime"); goto end; }
+    XrCompositionLayerPassthroughFB pass = { XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB };
+    int capture=(*e)->GetBooleanField(e,obj,(*e)->GetFieldID(e,cls,"capture","Z"));
+    int alpha = 0;
+    if (hasPass) {
+        PFN_xrCreatePassthroughFB create = 0;
+        PFN_xrCreatePassthroughLayerFB make = 0;
+        xrGetInstanceProcAddr(inst, "xrCreatePassthroughFB", (PFN_xrVoidFunction *)&create);
+        xrGetInstanceProcAddr(inst, "xrCreatePassthroughLayerFB", (PFN_xrVoidFunction *)&make);
+        XrPassthroughCreateInfoFB pci = { XR_TYPE_PASSTHROUGH_CREATE_INFO_FB, 0, XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB };
+        XrPassthroughLayerCreateInfoFB lci = { XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB, 0, 0, XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB, XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB };
+        if (create && make && create(sess, &pci, &lci.passthrough) == 0) make(sess, &lci, &pass.layerHandle);
+    }
+    XrEnvironmentBlendMode modes[16];
+    if (!pass.layerHandle && xrEnumerateEnvironmentBlendModes(inst, sys, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 16, &count, modes) == 0)
+        for (int i = 0; i < count; i++) if (modes[i] == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND) alpha = 1;
+    (*e)->SetBooleanField(e, obj, mixed_field, pass.layerHandle || alpha);
+    for (int i = 0; i < 2; i++) {
+        XrSwapchainCreateInfo si = { XR_TYPE_SWAPCHAIN_CREATE_INFO, 0, 0, XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | ((capture && fmt==VK_FORMAT_B8G8R8A8_SRGB)?XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT:0), fmt, 1, width[i], height[i], 1, 1, 1 };
+        CHECK(xrCreateSwapchain(sess, &si, &swap[i]));
+        for (int j = 0; j < 8; j++) imgs[i][j].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR;
+        CHECK(xrEnumerateSwapchainImages(swap[i], 0, &count, 0));
+        if (count > 8) goto end;
+        CHECK(xrEnumerateSwapchainImages(swap[i], count, &count, (XrSwapchainImageBaseHeader *)imgs[i]));
+        VkImage images[8];
+        for (uint32_t j = 0; j < count; j++) images[j] = imgs[i][j].image;
+        if (!vk_runtime_resize(runtime, i, width[i], height[i], count, images)) { __android_log_print(6, "Horizon", "swapchain views"); goto end; }
+    }
+    if ((*e)->GetBooleanField(e, obj, stop)) { result = 0; goto end; }
+    if (!vk_runtime_load(runtime, e, assets, scene, night)) { __android_log_print(6, "Horizon", "scene load %s", scene); goto end; }
+    __android_log_print(4, "Horizon", "vulkan swapchain ready pass=%d alpha=%d", pass.layerHandle != 0, alpha);
+    int running = 0, submitted = 0;
+    tracked=rates&&tracked&&gaze_setup(&gaze,inst,sys,sess);
+    __android_log_print(4,"Horizon","eye gaze binding=%d",tracked);
+    const float eye_height = streq(scene, "Starfish") ? 0.0f : 1.55f;
+    float immersion = 1;
+    long started = 0;
+    float scale = 1.f;
+    double workload = 0;
+    int samples=0; float pressure=0;
+    XrCompositionLayerSettingsFB layerSettings = { XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB, 0, XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB | XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB };
+    while (!(*e)->GetBooleanField(e, obj, stop)) {
+        XrEventDataBuffer event = { XR_TYPE_EVENT_DATA_BUFFER };
+        while (xrPollEvent(inst, &event) == XR_SUCCESS) {
+            if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+                XrSessionState state = ((XrEventDataSessionStateChanged *)&event)->state;
+                __android_log_print(4, "Horizon", "state %d", state);
+                (*e)->SetBooleanField(e, obj, (*e)->GetFieldID(e, cls, "focusedXR", "Z"), state == XR_SESSION_STATE_FOCUSED);
+                if (state == XR_SESSION_STATE_READY) { XrSessionBeginInfo bi = { XR_TYPE_SESSION_BEGIN_INFO, 0, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO }; CHECK(xrBeginSession(sess, &bi)); running = 1; }
+                if (state >= XR_SESSION_STATE_STOPPING) { if (state == XR_SESSION_STATE_STOPPING) xrEndSession(sess); result = 0; goto end; }
+            }
+            event.type = XR_TYPE_EVENT_DATA_BUFFER;
+            event.next = 0;
+        }
+        if (!running) { usleep(10000); continue; }
+        XrFrameState frame = { XR_TYPE_FRAME_STATE };
+        CHECK(xrWaitFrame(sess, 0, &frame));
+        CHECK(xrBeginFrame(sess, 0));
+        XrCompositionLayerProjectionView pv[2] = {0};
+        XrCompositionLayerProjection layer = { XR_TYPE_COMPOSITION_LAYER_PROJECTION, hasLayerSettings ? &layerSettings : 0, 0, space, 2, pv };
+        int mixed = (*e)->GetBooleanField(e, obj, mixed_field);
+        if (pass.layerHandle || alpha) layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+        const XrCompositionLayerBaseHeader *layers[] = { (void *)&pass, (void *)&layer };
+        XrFrameEndInfo fe = { XR_TYPE_FRAME_END_INFO, 0, frame.predictedDisplayTime, alpha ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 0, layers + (!pass.layerHandle) };
+        if (frame.shouldRender) {
+            XrViewLocateInfo li = { XR_TYPE_VIEW_LOCATE_INFO, 0, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, frame.predictedDisplayTime, space };
+            XrViewState vs = { XR_TYPE_VIEW_STATE };
+            XrView v[2] = { { XR_TYPE_VIEW }, { XR_TYPE_VIEW } };
+            CHECK(xrLocateViews(sess, &li, &vs, 2, &count, v));
+            if (count == 2 && (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
+                float goal = mixed ? (*e)->GetFloatField(e, obj, target_field) : 1.0f;
+                immersion += 0.21f * (goal - immersion);
+                if (fabsf(goal - immersion) < 0.001f) immersion = goal;
+                if (!started) started = frame.predictedDisplayTime;
+                float time = (float)(frame.predictedDisplayTime - started) * 1e-9f;
+                float time_of_day = night ? 1.0f : 0.0f;
+                const XrVector3f left = v[0].pose.position, right = v[1].pose.position;
+                const float head[3] = { (left.x + right.x) * .5f, (left.y + right.y) * .5f + eye_height,
+                                        (left.z + right.z) * .5f };
+                float dir[3];
+                int valid=tracked&&gaze_frame(&gaze,sess,space,frame.predictedDisplayTime,dir);
+                if(valid!=gaze.valid){gaze.valid=valid;__android_log_print(4,"Horizon","eye gaze active=%d",valid);}
+                struct timespec before, after;
+                clock_gettime(CLOCK_MONOTONIC, &before);
+                for (int i = 0; i < 2; i++) {
+                    uint32_t index;
+                    CHECK(xrAcquireSwapchainImage(swap[i], 0, &index));
+                    XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, 0, XR_INFINITE_DURATION };
+                    CHECK(xrWaitSwapchainImage(swap[i], &wi));
+                    float view_m[16], proj[16], world_to_proj[16];
+                    XrQuaternionf q = v[i].pose.orientation;
+                    XrVector3f p = v[i].pose.position;
+                    float eye[3] = { p.x, p.y + eye_height, p.z };
+                    quat_view(view_m, q.x, q.y, q.z, q.w, eye[0], eye[1], eye[2]);
+                    projection(proj, v[i].fov.angleLeft, v[i].fov.angleRight, v[i].fov.angleDown, v[i].fov.angleUp, vk_runtime_far(runtime));
+                    mul(world_to_proj, proj, view_m);
+                    float uv[3]={.5f,.5f,pressure};
+                    if(valid)gaze_uv(world_to_proj,dir,uv);
+                    VkExtent2D extent = { width[i] * scale, height[i] * scale };
+                    int drawn = vk_runtime_draw(runtime, i, index, extent, world_to_proj, eye, head, time, time_of_day, immersion, gamma,uv);
+
+                    if (!drawn) {
+                        __android_log_print(6, "Horizon", "draw failed %s eye=%d", scene, i);
+                        xrEndFrame(sess, &fe);
+                        goto end;
+                    }
+                    pv[i] = (XrCompositionLayerProjectionView){ XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, 0, v[i].pose, v[i].fov, { swap[i], { { (width[i]-extent.width)/2, (height[i]-extent.height)/2 }, { extent.width, extent.height } }, 0 } };
+                }
+                if (!submitted && capture) vk_runtime_capture(runtime,e,obj);
+                for(int i=0;i<2;i++) CHECK(xrReleaseSwapchainImage(swap[i], 0));
+                clock_gettime(CLOCK_MONOTONIC, &after);
+                // One command buffer and one fence for both eyes. Exclude startup and xrWaitFrame.
+                if (submitted && frame.predictedDisplayPeriod > 0) {
+                    double ns = (after.tv_sec - before.tv_sec) * 1e9 + after.tv_nsec - before.tv_nsec;
+                    workload += ns / frame.predictedDisplayPeriod;
+                    if (++samples == 24) {
+                        float load = workload / samples;
+                        __android_log_print(4, "Horizon", "stereo load %.2f scale %.2f", load, scale);
+                        // Preserve native resolution. Adapt the peripheral shading budget only.
+                        if(load>1.04f)pressure=fminf(1.f,pressure+.25f);
+                        else if(load<.80f)pressure=fmaxf(0.f,pressure-.10f);
+                        samples = 0;
+                        workload = 0;
+                    }
+                }
+                fe.layerCount = pass.layerHandle ? 2 : 1;
+            }
+        }
+        XrResult er = xrEndFrame(sess, &fe);
+        if (er == XR_ERROR_LAYER_INVALID && hasLayerSettings) { hasLayerSettings = 0; continue; }
+        CHECK(er);
+        if (!submitted && fe.layerCount && er == XR_SUCCESS) {
+            submitted = 1;
+            __android_log_print(4, "Horizon", "first stereo frame submitted alpha=%d immersion=%.2f", alpha, immersion);
+
+        }
+    }
+    result = 0;
+end:
+    if (runtime) vk_runtime_destroy(runtime);
+    if(gaze.space)xrDestroySpace(gaze.space);
+    if (sess) xrDestroySession(sess);
+    if(gaze.set)xrDestroyActionSet(gaze.set);
+    if (vk_device) vkDestroyDevice(vk_device, NULL);
+    if (vk_instance) vkDestroyInstance(vk_instance, NULL);
+    if (inst) xrDestroyInstance(inst);
+    if (scene) (*e)->ReleaseStringUTFChars(e, scene_str, scene);
+    return result;
+}
