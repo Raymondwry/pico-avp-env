@@ -31,6 +31,25 @@ final class Downloads {
         try(InputStream f=c.getAssets().open("scene/"+key+"/scene.json")){return true;}
         catch(IOException e){return false;}
     }
+    static String progress(String key){return status.get(key);}
+    static void start(Context c,ScenePack pack){
+        String key=pack.key;
+        String old=status.get(key);
+        if(old!=null&&!old.startsWith("重试"))return;
+        status.put(key,"等待下载");
+        File dir=new File(c.getFilesDir(),"environments");
+        queue.execute(()->{
+            try{
+                pack.install(dir,s->status.put(key,s));
+                status.remove(key);
+            }catch(Exception e){
+                android.util.Log.w("Horizon","Download "+key,e);
+                String reason="HTTP 404".equals(e.getMessage())?"资源未发布":
+                    "空间不足".equals(e.getMessage())?"空间不足":"检查网络";
+                status.put(key,"重试 · "+reason);
+            }
+        });
+    }
     static void bind(Context c,ScenePack pack,FrameLayout preview,ImageView tile,LinearLayout modes,Button download,TextView badge){
         String key=pack.key;
         ColorMatrix gray=new ColorMatrix();gray.setSaturation(0);
@@ -58,21 +77,7 @@ final class Downloads {
         Update refresh=new Update();
         View.OnClickListener start=v->{
             if(ready(c,key)){refresh.run();return;}
-            String old=status.get(key);
-            if(old!=null&&!old.startsWith("重试"))return;
-            status.put(key,"等待下载");
-            File dir=new File(c.getFilesDir(),"environments");
-            queue.execute(()->{
-                try{
-                    pack.install(dir,s->status.put(key,s));
-                    status.remove(key);
-                }catch(Exception e){
-                    android.util.Log.w("Horizon","Download "+key,e);
-                    String reason="HTTP 404".equals(e.getMessage())?"资源未发布":
-                        "空间不足".equals(e.getMessage())?"空间不足":"检查网络";
-                    status.put(key,"重试 · "+reason);
-                }
-            });
+            Downloads.start(c,pack);
             refresh.run();
         };
         download.setOnClickListener(start);

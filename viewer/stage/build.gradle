@@ -1,0 +1,48 @@
+plugins {
+    id 'com.android.application' version '8.10.1'
+    id 'org.jetbrains.kotlin.android' version '2.2.21'
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.2.21'
+}
+
+layout.buildDirectory.set(file('../cache/stage/build'))
+android {
+    namespace 'local.pico.horizon.stage56'
+    compileSdk 35
+    defaultConfig {
+        minSdk 29
+        targetSdk 35
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    sourceSets.main {
+        manifest.srcFile 'AndroidManifest.xml'
+        java.srcDirs = ['../cache/stage/src']
+        res.srcDirs = ['../res']
+    }
+    buildFeatures { compose true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// PICO ships the spatial versions of these Compose modules.
+configurations.configureEach {
+    exclude group: 'androidx.compose.ui', module: 'ui'
+    exclude group: 'androidx.compose.ui', module: 'ui-graphics'
+    exclude group: 'androidx.compose.ui', module: 'ui-text'
+    exclude group: 'androidx.compose.foundation', module: 'foundation'
+}
+dependencies {
+    implementation platform('com.pico.spatial:bom:6.3.4')
+    implementation 'com.pico.spatial.core:core'
+    implementation 'com.pico.spatial.tracking:tracking'
+    implementation 'com.pico.spatial.ui:foundation'
+    implementation 'com.pico.spatial.ui:design'
+    implementation 'androidx.activity:activity-compose:1.10.1'
+}
+tasks.register('stageSources', Sync) {
+    from('.') { include '*.java', '*.kt' }
+    from('..') { include 'Downloads.java', 'ScenePack.java' }
+    into '../cache/stage/src'
+}
+preBuild.dependsOn stageSources

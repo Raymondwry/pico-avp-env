@@ -17,6 +17,8 @@
 /viewer/imgtools/
 /viewer/ndk.zip
 /viewer/cache/
+/viewer/stage/.kotlin/
+/viewer/stage/.gradle/
 
 # Extracted environments and generated assets
 /export/Library/
@@ -82,3 +84,12 @@
 !/viewer/res/drawable-nodpi/horizon.png
 /viewer/v36/
 /viewer/v37/
+
+# Local APK extraction and Stage experiments
+/viewer/v35/AndroidManifest.xml
+/viewer/v35/resources.arsc
+*.apk.part[0-9]*
+/viewer/v3[89]/
+/viewer/v4[0-9]/
+/viewer/v5[0-4]/
+/viewer/crown_probe/

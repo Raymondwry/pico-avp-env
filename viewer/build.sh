@@ -1,8 +1,9 @@
 set -eu
 cd "$(dirname "$0")"
-case "${1:-vulkan}" in
+case "${1:-stage}" in
+ stage) exec sh stage/build.sh "${2:-full}" ;;
  vulkan) ;;
- *) echo "usage: sh build.sh [vulkan]" >&2; exit 2 ;;
+ *) echo "usage: sh build.sh [stage [full|lite]|vulkan]" >&2; exit 2 ;;
 esac
 . ./compile.sh
 export PATH=$JAVA_HOME/bin:$PWD/../sdk/android-15:$PATH

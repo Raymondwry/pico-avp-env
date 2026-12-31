@@ -15,4 +15,11 @@
 <activity android:name=".ViewXR" android:exported="false" android:launchMode="singleTask" android:screenOrientation="landscape" android:configChanges="orientation|screenSize|keyboardHidden" android:resizeableActivity="false">
 <meta-data android:name="pvr.app.type" android:value="vr"/>
 <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD"/></intent-filter></activity>
+<activity android:name=".ImmersionStage" android:exported="false">
+<meta-data android:name="pico.spatial.stage.id" android:value="HorizonProgressive"/>
+<meta-data android:name="pico.spatial.stage.style" android:value="2"/>
+<meta-data android:name="pico.spatial.stage.immersion" android:value="50"/>
+<meta-data android:name="pico.spatial.stage.immersion_min" android:value="0"/>
+<meta-data android:name="pico.spatial.stage.immersion_max" android:value="100"/>
+</activity>
 </application></manifest>

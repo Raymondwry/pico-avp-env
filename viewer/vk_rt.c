@@ -147,6 +147,8 @@ struct VkRuntime {
     VkRenderPass scene_pass, post_pass;
     VkDescriptorSetLayout input_layout;
     int tile_hdr, mv;
+    int stage_output; // Stage records the atlas resolve before submitting each stereo pair.
+    int full_rate; // A supersampled eye crop must never inherit coarse shading.
     float left_focus[3];
     VkShaderModule post_vert, post_frag;
     VkPipeline post_pipeline;
@@ -617,11 +619,17 @@ static int create_pipeline(VkRuntime *rt, Variant *variant) {
     };
     if(rt->direct)blend_attachment.colorWriteMask=7; // Preserve the immersion alpha from the clear.
     VkPipelineFragmentShadingRateStateCreateInfoKHR rate={VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR,info.pNext,{1,1},{VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR}};
+    // Evaluate animated normals and specular reflections per pixel, even outside gaze.
+    if (!strncmp(variant->name, "ark_water", 9) ||
+        (rt->stage_output && (!strncmp(variant->name,"ark_tree",8) || !strncmp(variant->name,"ark_vegetation",14))))
+        rate.combinerOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
     if(rt->rates)info.pNext=&rate;
     if(vkCreateGraphicsPipelines(rt->device,VK_NULL_HANDLE,1,&info,NULL,&variant->pipeline)!=VK_SUCCESS)return 0;
     // The single-subpass cache pass is not compatible with the two-subpass scene.
     if(rt->tile_hdr && rt->terrain_pass && !variant->state && !strncmp(variant->name,"ark_base_",9)){
         info.renderPass=rt->terrain_pass;
+        // Cached surfaces outlive the gaze sample that triggered their bake.
+        if(rt->stage_output)rate.combinerOps[1]=VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
         if(vkCreateGraphicsPipelines(rt->device,VK_NULL_HANDLE,1,&info,NULL,&variant->bake_pipeline)!=VK_SUCCESS)
             rt->cache_failed=1;
     }
@@ -780,8 +788,9 @@ int vk_runtime_create(VkRuntime **out, VkPhysicalDevice gpu, VkDevice device, Vk
         info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
         if (vkCreateSampler(device, &info, NULL, &rt->graph_samplers[address]) != VK_SUCCESS) return 0;
     }
-    sampler_info.anisotropyEnable=VK_FALSE;
+    // Keep the same 2x grazing-angle filtering for water as for terrain.
     if(vkCreateSampler(device,&sampler_info,NULL,&rt->water_sampler)!=VK_SUCCESS)return 0;
+    sampler_info.anisotropyEnable=VK_FALSE;
     sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (vkCreateSampler(device, &sampler_info, NULL, &rt->post_sampler) != VK_SUCCESS) return 0;
 
@@ -1775,7 +1784,9 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
         if(outside(d,world_to_proj))continue;
         float distance = 0;
         for (int axis = 0; axis < 3; axis++) {
-            float delta = d->center[axis] - head[axis];
+            // Vertex density must not move a static transparent layer across adjacent layers.
+            float center = d->bounded ? 0.5f*(d->low[axis]+d->high[axis]) : d->center[axis];
+            float delta = center - head[axis];
             distance += delta * delta;
         }
         distances[i] = distance;
@@ -1921,7 +1932,7 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
     vkCmdPushConstants(rt->cmd, rt->post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), pc);
     vkCmdDraw(rt->cmd, 3, 1, 0, 0);
     vkCmdEndRenderPass(rt->cmd);
-    return (!eye && !rt->mv) || (vkEndCommandBuffer(rt->cmd) == VK_SUCCESS && submit_wait(rt));
+    return rt->stage_output || (!eye && !rt->mv) || (vkEndCommandBuffer(rt->cmd) == VK_SUCCESS && submit_wait(rt));
 }
 
 void vk_runtime_destroy(VkRuntime *rt) {

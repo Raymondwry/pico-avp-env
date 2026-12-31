@@ -53,7 +53,7 @@ static int rate_image(VkRuntime *rt, Eye *eye){
 }
 
 // Eye-local coherent transfer buffers are reused after the stereo fence completes.
-static int fill_rate(Eye *eye,const float *focus,uint8_t *tiles,uint32_t w,uint32_t h){
+static int fill_rate(Eye *eye,const float *focus,uint8_t *tiles,uint32_t w,uint32_t h,int stage){
     int fallback=focus[2]<0;
     float pressure=fallback?-1.f-focus[2]:focus[2];
     int level=(int)(pressure*4+.5f);
@@ -63,13 +63,16 @@ static int fill_rate(Eye *eye,const float *focus,uint8_t *tiles,uint32_t w,uint3
     // Never shrink the tracked 1x1 core under load. Widen it on tracking loss.
     float f=fallback?.19f-.0175f*level:.12f;
     float mid=fallback?.40f-.033f*level:.36f-.025f*level;
+    // A Stage atlas undergoes a second sampling pass. Avoid 4x4 blocks in it.
+    if(stage)f=fallback?.32f:.24f;
+    uint8_t outer=stage?5:10;
     for(uint32_t y=0;y<h;y++){
         float v=(y+.5f)/h-focus[1];
         uint8_t *row=tiles+y*w;
-        if(v*v>=mid*mid){memset(row,10,w);continue;}
+        if(v*v>=mid*mid){memset(row,outer,w);continue;}
         for(uint32_t x=0;x<w;x++){
             float u=(x+.5f)/w-focus[0],r=u*u+v*v;
-            row[x]=r<f*f?0:r<mid*mid?5:10;
+            row[x]=r<f*f?0:r<mid*mid?5:outer;
         }
     }
     return 1;
@@ -79,8 +82,17 @@ static void update_rate(VkRuntime *rt,Eye *eye,const float *focus){
     uint32_t w=eye->rate.width,h=eye->rate.height,layers=rt->mv?2:1;
     int initial=eye->tier<0;
     uint8_t *tiles=eye->tiles.mapped;
-    int dirty=fill_rate(eye,rt->mv?rt->left_focus:focus,tiles,w,h);
-    if(rt->mv)dirty|=fill_rate(&rt->eyes[1],focus,tiles+w*h,w,h);
+    int dirty;
+    if(rt->full_rate){
+        if(eye->tier==10)return;
+        memset(tiles,0,w*h*layers);
+        eye->tier=10;
+        if(rt->mv)rt->eyes[1].tier=10;
+        dirty=1;
+    }else{
+        dirty=fill_rate(eye,rt->mv?rt->left_focus:focus,tiles,w,h,rt->stage_output);
+        if(rt->mv)dirty|=fill_rate(&rt->eyes[1],focus,tiles+w*h,w,h,rt->stage_output);
+    }
     if(!dirty)return;
     VkImageLayout read=VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
     VkAccessFlags access=VK_ACCESS_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR;

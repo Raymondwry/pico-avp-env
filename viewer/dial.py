@@ -19,5 +19,5 @@ try:
   time.sleep(.045)
   with lock:
    n=ticks;ticks=0
-  if n:shell('am','broadcast','--async','--receiver-registered-only','-a','local.pico.horizon.DIAL','-p','local.pico.horizon','--ei','step',str(n))
+  if n:shell('am','broadcast','--async','--receiver-registered-only','-a','local.pico.horizon.DIAL','-p','local.pico.horizon.vulkan','--ei','step',str(n))
 finally:p.terminate()

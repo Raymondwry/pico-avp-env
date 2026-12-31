@@ -1,0 +1,105 @@
+// Resolve a rendered eye directly into the Stage atlas, without a third image.
+typedef struct {
+ VkPipeline pipeline;
+ VkPipelineLayout layout;
+ VkRenderPass pass;
+ VkDescriptorPool pool;
+ VkDescriptorSet set[2];
+ VkImageView views[16];
+ VkFramebuffer fb[16];
+} Resolve;
+
+static int create_resolve(Resolve *r,VkRuntime *rt,AAssetManager *assets,Image eye[2],
+                          VkExtent2D size,VkImage *images,uint32_t count){
+ VkDevice d=rt->device;
+ VkAttachmentDescription attachment={.format=rt->swap_format,.samples=VK_SAMPLE_COUNT_1_BIT,
+  .loadOp=VK_ATTACHMENT_LOAD_OP_LOAD,.storeOp=VK_ATTACHMENT_STORE_OP_STORE,
+  .stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE,.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE,
+  .initialLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,.finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+ VkAttachmentReference ref={0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+ VkSubpassDescription sub={.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS,.colorAttachmentCount=1,.pColorAttachments=&ref};
+ VkRenderPassCreateInfo pass={VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,0,0,1,&attachment,1,&sub};
+ if(vkCreateRenderPass(d,&pass,0,&r->pass)!=VK_SUCCESS)return 0;
+ for(uint32_t i=0;i<count;i++){
+  VkImageViewCreateInfo view={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=images[i],
+   .viewType=VK_IMAGE_VIEW_TYPE_2D,.format=rt->swap_format,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+  if(vkCreateImageView(d,&view,0,&r->views[i])!=VK_SUCCESS)return 0;
+  VkFramebufferCreateInfo fb={VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,0,0,r->pass,1,&r->views[i],size.width,size.height,1};
+  if(vkCreateFramebuffer(d,&fb,0,&r->fb[i])!=VK_SUCCESS)return 0;
+ }
+ VkDescriptorPoolSize entries={VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2};
+ VkDescriptorPoolCreateInfo pool={VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,0,0,2,1,&entries};
+ if(vkCreateDescriptorPool(d,&pool,0,&r->pool)!=VK_SUCCESS)return 0;
+ VkDescriptorSetLayout layouts[]={rt->post_set_layout,rt->post_set_layout};
+ VkDescriptorSetAllocateInfo alloc={VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,0,r->pool,2,layouts};
+ if(vkAllocateDescriptorSets(d,&alloc,r->set)!=VK_SUCCESS)return 0;
+ for(int e=0;e<2;e++){
+  VkDescriptorImageInfo image={rt->post_sampler,eye[e].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkWriteDescriptorSet write={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,0,r->set[e],0,0,1,entries.type,&image};
+  vkUpdateDescriptorSets(d,1,&write,0,0);
+ }
+ VkPushConstantRange push={VK_SHADER_STAGE_FRAGMENT_BIT,0,20};
+ VkPipelineLayoutCreateInfo layout={VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,0,0,1,layouts,1,&push};
+ if(vkCreatePipelineLayout(d,&layout,0,&r->layout)!=VK_SUCCESS)return 0;
+ VkShaderModule frag=load_module(rt,assets,"resolve.spv");
+ if(!frag)return 0;
+ VkPipelineShaderStageCreateInfo stages[]={
+  {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,0,0,VK_SHADER_STAGE_VERTEX_BIT,rt->post_vert,"main"},
+  {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,0,0,VK_SHADER_STAGE_FRAGMENT_BIT,frag,"main"}};
+ VkPipelineVertexInputStateCreateInfo vi={VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+ VkPipelineInputAssemblyStateCreateInfo ia={VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,0,0,VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+ VkPipelineViewportStateCreateInfo vp={.sType=VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,.viewportCount=1,.scissorCount=1};
+ VkPipelineRasterizationStateCreateInfo rs={.sType=VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,.lineWidth=1};
+ VkPipelineMultisampleStateCreateInfo ms={.sType=VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT};
+ VkPipelineColorBlendAttachmentState blend={.blendEnable=VK_TRUE,.colorWriteMask=15,
+  .srcColorBlendFactor=VK_BLEND_FACTOR_SRC_ALPHA,.dstColorBlendFactor=VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+  .srcAlphaBlendFactor=VK_BLEND_FACTOR_ONE,.dstAlphaBlendFactor=VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA};
+ VkPipelineColorBlendStateCreateInfo cb={.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,.attachmentCount=1,.pAttachments=&blend};
+ VkDynamicState states[]={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR};
+ VkPipelineDynamicStateCreateInfo dyn={VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,0,0,2,states};
+ VkGraphicsPipelineCreateInfo info={.sType=VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,.stageCount=2,.pStages=stages,
+  .pVertexInputState=&vi,.pInputAssemblyState=&ia,.pViewportState=&vp,.pRasterizationState=&rs,
+  .pMultisampleState=&ms,.pColorBlendState=&cb,.pDynamicState=&dyn,.layout=r->layout,.renderPass=r->pass};
+ VkResult result=vkCreateGraphicsPipelines(d,0,1,&info,0,&r->pipeline);
+ vkDestroyShaderModule(d,frag,0);
+ return result==VK_SUCCESS;
+}
+
+static void resolve_pair(Resolve *r,VkCommandBuffer cmd,VkImage atlas,int idx,Image eye[2],
+                         int x,int top,int stride,int side,int offset,int tile,int left,int upper){
+ barrier(cmd,atlas,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,1);
+ int layered=eye[0].image==eye[1].image;
+ for(int e=0;e<2;e++){
+  if(!layered||!e)barrier(cmd,eye[e].image,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,1+layered);
+  int y=top+e*stride;
+  VkRect2D rect={{x,y},{side,side}};
+  VkViewport viewport={x,y,side,side,0,1};
+  VkRenderPassBeginInfo pass={VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,0,r->pass,r->fb[idx],rect};
+  vkCmdBeginRenderPass(cmd,&pass,VK_SUBPASS_CONTENTS_INLINE);
+  vkCmdSetViewport(cmd,0,1,&viewport);
+  vkCmdSetScissor(cmd,0,1,&rect);
+  vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,r->pipeline);
+  vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,r->layout,0,1,&r->set[e],0,0);
+  int region[]={side,offset,tile,left,upper};
+  vkCmdPushConstants(cmd,r->layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(region),region);
+  vkCmdDraw(cmd,3,1,0,0);
+  vkCmdEndRenderPass(cmd);
+  if(!layered||e)barrier(cmd,eye[e].image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,1+layered);
+ }
+ barrier(cmd,atlas,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,1);
+}
+
+static void destroy_resolve(Resolve *r,VkDevice d){
+ vkDestroyPipeline(d,r->pipeline,0);
+ vkDestroyPipelineLayout(d,r->layout,0);
+ vkDestroyDescriptorPool(d,r->pool,0);
+ for(int i=0;i<16;i++){
+  vkDestroyFramebuffer(d,r->fb[i],0);
+  vkDestroyImageView(d,r->views[i],0);
+ }
+ vkDestroyRenderPass(d,r->pass,0);
+}

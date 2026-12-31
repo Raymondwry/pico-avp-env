@@ -10,6 +10,15 @@ public class Home extends Activity{
  int level=100;
  SeekBar slider;
  Panel panel;
+ void openImmersion(){
+ startActivityForResult(new Intent(this,ImmersionStage.class),49);}
+ @Override protected void onActivityResult(int code,int result,Intent data){
+ super.onActivityResult(code,result,data);
+ if(code!=49||result!=RESULT_OK||data==null||slider==null)return;
+ int selected=data.getIntExtra("level",-1);
+ if(selected<0||selected>100)return;
+ slider.setProgress(selected);
+ android.util.Log.i("Horizon","Panel applied "+slider.getProgress());}
  public void onNewIntent(Intent intent){
  super.onNewIntent(intent);setIntent(intent);
  if(panel!=null&&intent.getBooleanExtra("inScene",false))panel.showApps.accept(intent.getBooleanExtra("apps",false));}
@@ -35,6 +44,7 @@ public class Home extends Activity{
  slider=panel.slider;
  if(scene!=null)panel.onLevel=value->scene.target=value*.01f;
  setContentView(panel.root);
+ if(getIntent().getBooleanExtra("testCrown",false)&&b==null)openImmersion();
  if(getIntent().getBooleanExtra("apps",false))panel.showApps.accept(true);}
  static final class Panel extends ContextWrapper {
  final java.util.function.Consumer<String> select;
@@ -192,13 +202,15 @@ public class Home extends Activity{
  TextView environments=tab("环境"),applications=tab("应用");environments.setSelected(true);
  tabs.addView(environments,dp(86),dp(40));tabs.addView(applications,dp(86),dp(40));header.addView(tabs);
  header.addView(new Space(this),new LinearLayout.LayoutParams(0,1,1));
- TextView percent=label("沉浸度  "+level+"%",14,0xffc8d8e2);header.addView(percent,dp(100),-2);
+ TextView percent=label("沉浸度  "+level+"% ›",14,0xffc8d8e2);header.addView(percent,dp(114),-2);
+ percent.setOnClickListener(v->((Home)context).openImmersion());
+ percent.setContentDescription("打开系统旋钮调节");
  slider=new SeekBar(this);slider.setMax(100);slider.setProgress(level);
  android.content.res.ColorStateList gold=android.content.res.ColorStateList.valueOf(0xffffd8a1);
  slider.setThumbTintList(gold);slider.setProgressTintList(gold);slider.setContentDescription("沉浸范围");
  slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
  public void onStartTrackingTouch(SeekBar bar){} public void onStopTrackingTouch(SeekBar bar){}
- public void onProgressChanged(SeekBar bar,int value,boolean user){level=value;if(onLevel!=null)onLevel.accept(value);percent.setText("沉浸度  "+value+"%");prefs.edit().putInt("level",value).apply();}});
+ public void onProgressChanged(SeekBar bar,int value,boolean user){level=value;if(onLevel!=null)onLevel.accept(value);percent.setText("沉浸度  "+value+"% ›");prefs.edit().putInt("level",value).apply();}});
  header.addView(slider,dp(Math.min(280,landscape/4)),dp(42));col.addView(header,-1,-2);
  String[] titles={"Joshua Tree","Bora Bora","Thórsmörk","Mount Hood","Yosemite","Haleakalā","Lake Vrangla","The Moon","Jupiter","White Sands","Cinema"};
  LinearLayout row=null;
