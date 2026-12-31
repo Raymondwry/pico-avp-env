@@ -23,7 +23,8 @@ typedef struct {
     VkDeviceMemory memory;
     VkDeviceAddress address;
     void *mapped;
-    VkDeviceSize size;
+    VkDeviceSize size, offset;
+    int borrowed;
 } Buffer;
 
 typedef struct {
@@ -170,6 +171,9 @@ struct VkRuntime {
     int logged_graphs;
     uint32_t push_bytes;
     VkExtent2D uniform_extent;
+    Buffer parameters;
+    float previous_tod;
+    uint32_t *draw_list, opaque_end, list_end;
     float far_plane;
     int night;
     int loaded;
@@ -207,6 +211,7 @@ static int make_buffer(VkRuntime *rt, VkDeviceSize size, VkBufferUsageFlags usag
 }
 
 static void drop_buffer(VkRuntime *rt, Buffer *buf) {
+    if (buf->borrowed) { memset(buf,0,sizeof(*buf)); return; }
     if (buf->mapped) vkUnmapMemory(rt->device, buf->memory);
     if (buf->buffer) vkDestroyBuffer(rt->device, buf->buffer, NULL);
     if (buf->memory) vkFreeMemory(rt->device, buf->memory, NULL);
@@ -1006,6 +1011,38 @@ static int pack_mesh(VkRuntime *rt, Draw *draw, Variant *variant, const uint8_t 
     return 1;
 }
 
+// Parameter data shares a lifetime and the same host-coherent memory.
+// 256 covers Vulkan's maximum required uniform-buffer offset alignment.
+// Plan with no allocation, then bind the identical layout to one mapping.
+static void parameter_slice(Buffer *pool, VkDeviceSize *cursor, Buffer *dst, VkDeviceSize size) {
+    VkDeviceSize start = (*cursor + 255) & ~(VkDeviceSize)255;
+    if (size < 16) size = 16;
+    *cursor = start + size;
+    if (!pool) return;
+    *dst = (Buffer){ .buffer=pool->buffer, .mapped=(uint8_t*)pool->mapped+start,
+        .address=pool->address+start, .size=size, .offset=start, .borrowed=1 };
+}
+
+static VkDeviceSize layout_parameters(VkRuntime *rt, Buffer *pool) {
+    VkDeviceSize cursor=0;
+    for(uint32_t i=0;i<rt->draw_count;i++){
+        Draw *d=&rt->draws[i];
+        Variant *v=&rt->variants[d->variant];
+        uint32_t size=d->uniform_len;
+        for(uint16_t b=0;b<v->buffer_count;b++)
+            if(!v->buffers[b].role && v->buffers[b].size>size)size=v->buffers[b].size;
+        parameter_slice(pool,&cursor,&d->uniforms,size);
+        parameter_slice(pool,&cursor,&d->instance,112);
+        parameter_slice(pool,&cursor,&d->runtime,1224);
+    }
+    for(uint32_t i=0;i<rt->graph_count;i++){
+        GraphDraw *g=&rt->graphs[i];
+        parameter_slice(pool,&cursor,&g->frame,512);
+        parameter_slice(pool,&cursor,&g->args_buf,16u*g->uniform_count);
+    }
+    return cursor;
+}
+
 static int load_graphs(VkRuntime *rt, AAssetManager *manager, const char *scene);
 static void fill_push(VkRuntime *rt, Draw *draw, Variant *variant, uint8_t *push,int eye);
 
@@ -1209,6 +1246,13 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
 
     VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     VkBufferUsageFlags addr = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    VkDeviceSize bytes=layout_parameters(rt,NULL);
+    if(bytes){
+        if(!make_buffer(rt,bytes,addr|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,host,&rt->parameters)
+           || !rt->parameters.mapped || !rt->parameters.address)return 0;
+        layout_parameters(rt,&rt->parameters);
+        LOG("scene parameters %u slices, %llu bytes",3*rt->draw_count+2*rt->graph_count,(unsigned long long)bytes);
+    }
     uint32_t ready = 0;
     for (uint32_t i = 0; i < rt->draw_count; i++) {
         Draw *draw = &rt->draws[i];
@@ -1217,15 +1261,6 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
         uint8_t *mesh = read_asset(manager, draw->mesh, &mesh_size);
         if (!mesh || !pack_mesh(rt, draw, variant, mesh, mesh_size)) { free(mesh); LOGE("mesh %s", draw->mesh); continue; }
         free(mesh);
-        uint32_t uniform_bytes = draw->uniform_len;
-        uint32_t instance_bytes = 112;
-        for (uint16_t b = 0; b < variant->buffer_count; b++) {
-            if (variant->buffers[b].role == 0 && variant->buffers[b].size > uniform_bytes)
-                uniform_bytes = variant->buffers[b].size;
-        }
-        if (!make_buffer(rt, uniform_bytes, addr, host, &draw->uniforms)) continue;
-        if (!make_buffer(rt, instance_bytes, addr, host, &draw->instance)) continue;
-        if (!make_buffer(rt, 1224, addr, host, &draw->runtime)) continue;
         memset(draw->uniforms.mapped, 0, draw->uniforms.size);
         memcpy(draw->uniforms.mapped, draw->uniform, draw->uniform_len);
         memset(draw->runtime.mapped, 0, draw->runtime.size);
@@ -1238,6 +1273,18 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
         for(int eye=0;eye<2;eye++)fill_push(rt,draw,variant,draw->push[eye],eye);
         draw->ready = 1;
         ready++;
+    }
+    // Keep stable source order within dome, opaque and transparent groups.
+    rt->draw_list=calloc(ready?ready:1,sizeof(uint32_t));
+    if(!rt->draw_list)return 0;
+    for(int group=0;group<3;group++){
+        for(uint32_t i=0;i<rt->draw_count;i++){
+            Draw *d=&rt->draws[i];
+            Variant *v=&rt->variants[d->variant];
+            int kind=(v->state&1)?2:(!strncmp(v->name,"ark_skydome",11)?0:1);
+            if(d->ready && group==kind)rt->draw_list[rt->list_end++]=i;
+        }
+        if(group==1)rt->opaque_end=rt->list_end;
     }
     load_graphs(rt, manager, scene);
     rt->post_vert = load_module(rt, manager, "vk/post.vert.spv");
@@ -1474,9 +1521,6 @@ static int load_graphs(VkRuntime *rt, AAssetManager *manager, const char *scene)
         memcpy(graph->index.mapped, uv + vertices * 8, (size_t)indices * 2);
         graph->index_count = indices;
         free(mesh);
-        uint32_t args_bytes = graph->uniform_count ? graph->uniform_count * 16 : 16;
-        if (!make_buffer(rt, 512, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host, &graph->frame)) continue;
-        if (!make_buffer(rt, args_bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, host, &graph->args_buf)) continue;
         memset(graph->args_buf.mapped, 0, graph->args_buf.size);
         // Day/night is fixed for this scene load, including its texture set.
         for (uint16_t u = 0; u < graph->uniform_count && u < 20; u++){
@@ -1486,8 +1530,8 @@ static int load_graphs(VkRuntime *rt, AAssetManager *manager, const char *scene)
         }
         VkDescriptorSetAllocateInfo set_ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = rt->graph_pool, .descriptorSetCount = 1, .pSetLayouts = &rt->graph_set_layout };
         if (vkAllocateDescriptorSets(rt->device, &set_ai, &graph->set) != VK_SUCCESS) continue;
-        VkDescriptorBufferInfo frame_info = { graph->frame.buffer, 0, rt->mv?512:96 };
-        VkDescriptorBufferInfo args_info = { graph->args_buf.buffer, 0, graph->args_buf.size };
+        VkDescriptorBufferInfo frame_info = { graph->frame.buffer, graph->frame.offset, rt->mv?512:96 };
+        VkDescriptorBufferInfo args_info = { graph->args_buf.buffer, graph->args_buf.offset, graph->args_buf.size };
         VkWriteDescriptorSet writes[22];
         VkDescriptorImageInfo images[20];
         writes[0] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = graph->set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &frame_info };
@@ -1649,6 +1693,8 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
     memcpy((uint8_t *)rt->global.mapped + 16, &time, 4);
     uint32_t frame_count = (uint32_t)(time * 60.0f);
     int resized=extent.width!=rt->uniform_extent.width || extent.height!=rt->uniform_extent.height;
+    int changed=resized || time_of_day!=rt->previous_tod;
+    rt->previous_tod=time_of_day;
     rt->uniform_extent=extent;
     for (uint32_t i = 0; i < rt->draw_count; i++) {
         Draw *draw = &rt->draws[i];
@@ -1658,7 +1704,7 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
             uint16_t size[2] = { extent.width, extent.height };
             memcpy((uint8_t *)draw->uniforms.mapped + target, size, sizeof(size));
         }
-        if (draw->time_offset != 0xFFFF && draw->time_offset + 4 <= draw->uniforms.size) memcpy((uint8_t *)draw->uniforms.mapped + draw->time_offset, &time_of_day, 4);
+        if (changed && draw->time_offset != 0xFFFF && draw->time_offset + 4 <= draw->uniforms.size) memcpy((uint8_t *)draw->uniforms.mapped + draw->time_offset, &time_of_day, 4);
         if (draw->anim_offset != 0xFFFF && draw->anim_offset + 4 <= draw->uniforms.size) memcpy((uint8_t *)draw->uniforms.mapped + draw->anim_offset, &time, 4);
         if (draw->frame_offset != 0xFFFF && draw->frame_offset + draw->frame_width <= draw->uniforms.size) {
             if (draw->frame_width == 2) {
@@ -1718,19 +1764,15 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
     VkDeviceSize zero = 0;
     uint32_t order[rt->draw_count + 1], count = 0;
     float distances[rt->draw_count + 1];
-    // The dome is a background, not an occluder for distant terrain and cloud cards.
-    for (int background = 1; background >= 0; background--) {
-        for (uint32_t i = 0; i < rt->draw_count; i++) {
-            Draw *d = &rt->draws[i];
-            Variant *variant = &rt->variants[d->variant];
-            if (!d->ready || (variant->state & 1)) continue;
-            if ((!strncmp(variant->name, "ark_skydome", 11)) == background && !outside(d,world_to_proj)) order[count++] = i;
-        }
+    for(uint32_t n=0;n<rt->opaque_end;n++){
+        uint32_t i=rt->draw_list[n];
+        if(!outside(&rt->draws[i],world_to_proj))order[count++]=i;
     }
-    uint32_t opaque = count;
-    for (uint32_t i = 0; i < rt->draw_count; i++) {
-        Draw *d = &rt->draws[i];
-        if (!d->ready || !(rt->variants[d->variant].state & 1) || outside(d,world_to_proj)) continue;
+    uint32_t opaque=count;
+    for(uint32_t n=rt->opaque_end;n<rt->list_end;n++){
+        uint32_t i=rt->draw_list[n];
+        Draw *d=&rt->draws[i];
+        if(outside(d,world_to_proj))continue;
         float distance = 0;
         for (int axis = 0; axis < 3; axis++) {
             float delta = d->center[axis] - head[axis];
@@ -1952,6 +1994,8 @@ void vk_runtime_destroy(VkRuntime *rt) {
     if (rt->pool) vkDestroyCommandPool(rt->device, rt->pool, NULL);
     free(rt->textures);
     free(rt->variants);
+    drop_buffer(rt,&rt->parameters);
+    free(rt->draw_list);
     free(rt->draws);
     free(rt->graphs);
     free(rt);
