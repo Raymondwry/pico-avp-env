@@ -10,6 +10,7 @@ public class ViewXR extends Activity implements Runnable{
  if(delta!=0&&mixed){target=Math.max(0,Math.min(1,target+Math.signum(delta)*.04f));android.util.Log.i("Horizon","dial "+target);return true;}}
  return super.dispatchGenericMotionEvent(event);}
  native int render();
+ native void setPackRoot(String path);
  public void onCreate(android.os.Bundle b){super.onCreate(b);crown=new Crown(this);crown.start();target=getIntent().getIntExtra("level",100)*.01f;getWindow().addFlags(128);if(android.os.Build.VERSION.SDK_INT>=33)getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,this::returnHome);current=new java.lang.ref.WeakReference<>(this);prepareButton();startLoop();}
  void returnHome(){
  if(isFinishing())return;
@@ -66,6 +67,7 @@ public class ViewXR extends Activity implements Runnable{
  try{
  String path=getIntent().getStringExtra("path");
  scene=path.split("/")[1];night=path.endsWith("Night.ktx");
+ setPackRoot(Downloads.root(this,scene).getAbsolutePath());
  capture=getIntent().getBooleanExtra("capture",false);
  audio();
  android.util.Log.i("Horizon","vulkan "+path);

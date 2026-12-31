@@ -1,20 +1,17 @@
 # 远景 Horizon
 
-PICO 头显上的 Vulkan 环境查看器。首页可选择环境和已安装应用，注视「环境」「应用」按钮时会抬起，悬停高亮沿圆角裁切。
+PICO 头显上的 Vulkan 沉浸环境查看器。
 
-## APK Release
+## 安装
 
-当前版本：`0.31`
+下载 [GitHub Releases](https://github.com/Raymondwry/pico-avp-env/releases) 中的 **Horizon.apk** 并安装。仅需一个 APK，无需手动合并资源。若发布页暂未出现这个文件，说明按需下载版尚未发布。
 
-- Release 页面：[v0.31](https://github.com/Raymondwry/pico-avp-env/releases/tag/v0.31)
-- 基础包：[Horizon-HDR.apk](https://github.com/Raymondwry/pico-avp-env/releases/download/v0.31/Horizon-HDR.apk)
+## 使用
 
-头显已安装场景分发包时，只更新基础包：
+- White Sands 和 Yosemite 随应用安装，离线可用。
+- 灰色预览和向下箭头表示环境还未下载。点击图片或下载按钮，应用会显示下载进度。
+- 下载完成后，图片恢复彩色，选择白天或夜间即可进入。没有夜景的环境只提供白天选项。
+- 首次下载请保持网络连接并预留安装空间。连接中断后点重试，已校验的分块会继续使用。
+- 已下载的环境保存在应用私有目录，清除应用数据或卸载会同时删除这些环境。
 
-```sh
-adb install-multiple -r Horizon-HDR.apk
-```
-
-完整安装需要同时装上各场景分发包。基础包本身不包含环境贴图和场景网格。
-
-本地打包产物位于 `viewer/v35/Horizon-HDR.apk`。
+旧版分包用户请在确认新版本资源可用后再迁移。

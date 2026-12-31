@@ -222,9 +222,11 @@ public class Home extends Activity{
  caption.addView(subtitle,-1,dp(22));
  card.addView(preview,new LinearLayout.LayoutParams(-1,0,1));link(preview,day,true,outline(0x22ffe4b5,0xffffe4b5,16));
  LinearLayout buttons=stack(true);buttons.setPadding(dp(4),dp(5),dp(4),dp(5));
+ ScenePack pack=Downloads.find(this,scene);
  boolean hasNight=false;
  try{hasNight=java.util.Arrays.asList(getAssets().list("maps/"+scene)).contains("Night.ktx");}
  catch(IOException e){android.util.Log.w("Horizon","Scene variants: "+scene,e);}
+ if(pack!=null)hasNight=pack.night;
  for(int j=0;j<(hasNight?2:1);j++){
  boolean daytime=j==0;
  Button t=new ModeButton(this);t.setText(daytime?"白天":"夜间");t.setTextSize(14);t.setTextColor(daytime?0xff241d14:0xffe1eaff);
@@ -236,6 +238,21 @@ public class Home extends Activity{
  link(t,daytime?day:night,true,null);
  }
  card.addView(buttons,-1,-2);
+ if(pack!=null&&!Downloads.ready(this,scene)){
+     TextView badge=label("↓",24,Color.WHITE);
+     badge.setGravity(Gravity.CENTER);
+     badge.setBackground(shape(0xe5122638,20));
+     FrameLayout.LayoutParams corner=new FrameLayout.LayoutParams(dp(36),dp(36),Gravity.TOP|Gravity.END);
+     corner.setMargins(0,dp(7),dp(7),0);preview.addView(badge,corner);
+     Button download=new Button(this);
+     download.setTextColor(0xffe1eaff);download.setTextSize(14);download.setPadding(0,0,0,0);
+     download.setBackground(states(shape(0xff314655,11),outline(0xff4c6b82,0xffffe4b5,11)));
+     download.setStateListAnimator(null);download.setSingleLine();
+     LinearLayout.LayoutParams measure=new LinearLayout.LayoutParams(-1,dp(40));
+     measure.setMargins(dp(8),dp(5),dp(8),dp(5));card.addView(download,measure);
+     raise(download,null);
+     Downloads.bind(this,pack,preview,tile,buttons,download,badge);
+ }
  }
  for(int i=names.length;i%cols!=0;i++){
  LinearLayout.LayoutParams pad=new LinearLayout.LayoutParams(0,-1,1);

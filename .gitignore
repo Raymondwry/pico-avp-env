@@ -76,3 +76,9 @@
 !/viewer/xr.aar
 !/viewer/lib/arm64-v8a/libopenxr_loader.so
 !/viewer/xr/**/*.so
+
+!/viewer/res/
+!/viewer/res/drawable-nodpi/
+!/viewer/res/drawable-nodpi/horizon.png
+/viewer/v36/
+/viewer/v37/

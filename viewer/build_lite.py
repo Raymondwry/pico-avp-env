@@ -1,83 +1,56 @@
-"""Build a standalone Lite APK from the split base without changing Full."""
-import argparse
-import copy
-import hashlib
+"""Build the single on-demand distribution from a renderer base and local packs."""
+import argparse, os, shutil, subprocess, tempfile, zipfile
 from pathlib import Path
-import shutil
-import struct
-import subprocess
-import tempfile
-import zipfile
-import zlib
+from horizon_parts import generate
 
-BUILTIN = ('Wolf', 'Yak')
-DOWNLOAD = ('Starfish', 'Jellyfish', 'Beluga', 'Hippo', 'Ibis', 'Jaguar',
-            'Lobster', 'Mole', 'Moose')
-ROOT = Path(__file__).resolve().parent
+ROOT=Path(__file__).resolve().parent
+SDK=ROOT.parent/'sdk'
+TOOLS=SDK/'android-15'
+ANDROID=SDK/'android-35/android.jar'
+BUILTIN=('Wolf','Yak')
 
+def run(*args):
+    subprocess.run(args,check=True,cwd=ROOT)
 
-def release_dex(data):
-    # This distribution's signed base already has the native scene installer
-    # and progress UI. Keep its DEX string offsets and all method bodies intact.
-    old = b'https://github.com/Raymondwry/pico-horizon-releases/releases/download/v0.32/'
-    new = b'https://github.com:443/Raymondwry/pico-avp-env/releases/download/v0.33-lite/'
-    if len(old) != len(new) or data.count(old) != 2 or not data.startswith(b'dex\n'):
-        raise ValueError('Expected the v0.32 scene downloader base')
-    data = bytearray(data.replace(old, new))
-    data[12:32] = hashlib.sha1(data[32:]).digest()
-    struct.pack_into('<I', data, 8, zlib.adler32(data[12:]))
-    return data
-
-
-def assemble(base, packs, raw):
-    with zipfile.ZipFile(base) as src, zipfile.ZipFile(raw, 'w') as out:
-        if any(n.startswith('assets/maps/') for n in src.namelist()):
-            raise ValueError('Use the base, not a merged APK')
-        for item in src.infolist():
-            if item.filename.startswith('META-INF/'):
-                continue
-            data = src.read(item)
-            if item.filename == 'classes.dex':
-                data = release_dex(data)
-            out.writestr(copy.copy(item), data)
-        for key in BUILTIN + DOWNLOAD:
-            with zipfile.ZipFile(packs / f'Horizon-{key}.zip') as pack:
-                required = {f'assets/scene/{key}/scene.json',
-                            f'assets/maps/{key}/{"Day" if key == "Starfish" else "Sky"}.ktx'}
-                if key != 'Jellyfish':
-                    required.add(f'assets/maps/{key}/Night.ktx')
-                if not required.issubset(pack.namelist()):
-                    raise ValueError(f'Incomplete scene: {key}')
-                for item in pack.infolist():
-                    name = item.filename
-                    if not name.startswith((f'assets/scene/{key}/', f'assets/maps/{key}/')) or '..' in name:
-                        raise ValueError(name)
-                    if key in BUILTIN:
-                        with pack.open(item) as reader, out.open(name, 'w') as writer:
-                            shutil.copyfileobj(reader, writer, 1024 * 1024)
-                if key in DOWNLOAD and pack.testzip() is not None:
-                    raise ValueError(f'Bad CRC: {key}')
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('base', type=Path)
-    parser.add_argument('--packs', type=Path, default=ROOT / 'v35/packs')
-    args = parser.parse_args()
-    sdk = ROOT.parent / 'sdk/android-15'
-    output = ROOT / 'v35/Horizon-Lite.apk'
-    with tempfile.TemporaryDirectory(dir=output.parent) as folder:
-        raw, aligned, signed = (Path(folder) / f'{s}.apk' for s in ('raw', 'aligned', 'signed'))
-        assemble(args.base, args.packs, raw)
-        subprocess.run([sdk / 'zipalign', '-P', '16', '4', raw, aligned], check=True)
-        subprocess.run([sdk / 'apksigner', 'sign', '--ks', ROOT / 'local.jks',
-                        '--ks-pass', 'env:HORIZON_KS_PASS', '--out', signed, aligned], check=True)
-        subprocess.run([sdk / 'apksigner', 'verify', signed], check=True)
-        subprocess.run([sdk / 'zipalign', '-c', '-P', '16', '4', signed], check=True)
-        subprocess.run([sdk / 'dexdump', '-c', signed], check=True)
+def build(base,packs,output,package):
+    os.environ['JAVA_HOME']=str(SDK/'amazon-corretto-17.jdk/Contents/Home')
+    os.environ['PATH']=os.environ['JAVA_HOME']+'/bin:'+str(TOOLS)+':'+os.environ['PATH']
+    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        work=Path(tmp)
+        classes=work/'classes'
+        classes.mkdir()
+        run('javac','--release','8','-classpath',ANDROID,'-d',classes,*ROOT.glob('*.java'))
+        run('d8','--lib',ANDROID,'--min-api','29','--output',work,*classes.rglob('*.class'))
+        run('aapt2','compile','--dir','res','-o',work/'compiled.zip')
+        raw,aligned,signed=(work/f'{name}.apk' for name in ('raw','aligned','signed'))
+        run('aapt2','link','--manifest','AndroidManifest.xml','--rename-manifest-package',package,
+            '-I',ANDROID,'-o',raw,work/'compiled.zip')
+        with zipfile.ZipFile(raw,'a') as out,zipfile.ZipFile(base) as src:
+            out.write(work/'classes.dex','classes.dex')
+            out.writestr('assets/catalog.txt',generate(packs))
+            for item in src.infolist():
+                name=item.filename
+                if not name.startswith(('assets/','lib/')) or name.startswith(('assets/maps/','assets/scene/','assets/catalog.txt')):
+                    continue
+                out.writestr(name,src.read(item))
+            for key in BUILTIN:
+                with zipfile.ZipFile(packs/f'Horizon-{key}.zip') as pack:
+                    for item in pack.infolist():
+                        if not item.filename.startswith((f'assets/maps/{key}/',f'assets/scene/{key}/')):raise ValueError(item.filename)
+                        with pack.open(item) as reader,out.open(item.filename,'w') as writer:
+                            shutil.copyfileobj(reader,writer,1024*1024)
+        run('zipalign','-P','16','4',raw,aligned)
+        run('apksigner','sign','--ks',ROOT/'local.jks','--ks-pass','env:HORIZON_KS_PASS','--out',signed,aligned)
+        run('apksigner','verify',signed)
+        run('zipalign','-c','-P','16','4',signed)
         signed.replace(output)
-    print(output, output.stat().st_size)
+    print(output,output.stat().st_size)
 
-
-if __name__ == '__main__':
-    main()
+if __name__=='__main__':
+    p=argparse.ArgumentParser()
+    p.add_argument('base',type=Path)
+    p.add_argument('--packs',type=Path,default=ROOT/'v35/packs')
+    p.add_argument('--output',type=Path,default=ROOT/'Horizon.apk')
+    p.add_argument('--package',default='local.pico.horizon.vulkan')
+    a=p.parse_args()
+    build(a.base,a.packs,a.output,a.package)

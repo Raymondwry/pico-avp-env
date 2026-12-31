@@ -1,4 +1,5 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.pico.horizon" android:versionCode="31" android:versionName="0.31">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.pico.horizon" android:versionCode="34" android:versionName="0.34">
+<uses-permission android:name="android.permission.INTERNET"/>
 <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
 <uses-permission android:name="com.picovr.permission.EYE_TRACKING"/>
 <uses-permission android:name="org.khronos.openxr.permission.OPENXR"/>
@@ -8,7 +9,7 @@
 <intent><action android:name="org.khronos.openxr.OpenXRRuntimeService"/></intent>
 <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
 </queries>
-<application android:largeHeap="true" android:label="远景 Horizon" android:theme="@android:style/Theme.Material.NoActionBar" android:allowBackup="false">
+<application android:icon="@drawable/horizon" android:largeHeap="true" android:label="远景 Horizon" android:theme="@android:style/Theme.Material.NoActionBar" android:allowBackup="false">
 <meta-data android:name="pico.spatial.isspatial" android:value="1"/>
 <activity android:name=".Home" android:exported="true" android:launchMode="singleTask" android:screenOrientation="landscape" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
 <activity android:name=".ViewXR" android:exported="false" android:launchMode="singleTask" android:screenOrientation="landscape" android:configChanges="orientation|screenSize|keyboardHidden" android:resizeableActivity="false">
