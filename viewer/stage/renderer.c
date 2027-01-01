@@ -15,14 +15,24 @@ static const int axes[6][3]={{3,2,1},{-3,2,-1},{1,3,2},{1,-3,-2},{1,2,-3},{-1,2,
 static float component(const float *v,int axis){
  return axis>0?v[axis-1]:-v[-axis-1];
 }
+static float face_depth(int face,const float *head){
+ float z=component(head+6,axes[face][2]);
+ for(int j=0;j<3;j++)z-=head[6+j]*head[9+j]/head[12];
+ return z;
+}
+// Maximum forward distance, in cube radii, occurs at a corner. Leave a
+// margin behind the head plane for stereo separation and motion.
+static int behind_head(int face,const float *head){
+ return face_depth(face,head)+fabsf(component(head+6,axes[face][0]))+
+        fabsf(component(head+6,axes[face][1]))<-.20f;
+}
 // The atlas is world locked. Only discard a cell if every point in it
 // is outside the guarded cone. Retain the rear margin during head motion.
 // Bound the affine dot product at its maximal corner in each UV cell.
 static unsigned visible_cells(int face,const float *head,int side,int offset,float limit,VkRect2D *clip){
  const int *axis=axes[face];
  float dx=component(head+6,axis[0]),dy=-component(head+6,axis[1]);
- float z=component(head+6,axis[2]);
- for(int j=0;j<3;j++)z-=head[6+j]*head[9+j]/head[12];
+ float z=face_depth(face,head);
  const int knots[]={0,1,2,3,4};
  unsigned mask=0;
  int x0=4,x1=0,y0=4,y1=0;
@@ -219,6 +229,10 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_HorizonStage_render(
  jmethodID diagnose=(*env)->GetMethodID(env,early,"diagnose","()Z");
  jmethodID saveLayer=(*env)->GetMethodID(env,early,"saveLayer","(Ljava/nio/ByteBuffer;IIILjava/lang/String;)V");
  int diagnosing=diagnose&&(*env)->CallBooleanMethod(env,obj,diagnose);
+ // The base is already in the atlas/history before any independent HD
+ // draw. Only layer inspection needs both intermediate images to persist.
+ int separate=diagnosing && aa && !stereo;
+ Image *detailEyes=separate?gaze:eye;
  vk_stage_keep_depth(diagnosing);
  REQ(vk_runtime_create(&rt,gpu,d,queue,family,fmt,rates,stereo));
  rt->stage_output=1;
@@ -259,8 +273,7 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_HorizonStage_render(
   REQ(make_image(rt,high,high,1,1,1,0,fmt,usage,VK_IMAGE_ASPECT_COLOR_BIT,&eye[e]));
   VkImage outputs[2]={eye[e].image,VK_NULL_HANDLE};
   uint32_t outputCount=1;
-  // Gaze crops write a second colour target so the base face stays intact.
-  if(aa){
+  if(separate){
    REQ(make_image(rt,high,high,1,1,1,0,fmt,usage,VK_IMAGE_ASPECT_COLOR_BIT,&gaze[e]));
    outputs[1]=gaze[e].image;
    outputCount=2;
@@ -270,7 +283,7 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_HorizonStage_render(
  REQ(vk_runtime_load(rt,env,assets,scene,night));
  REQ(make_image(rt,n/3,2*(n/3),1,1,1,0,fmt,VK_IMAGE_USAGE_TRANSFER_SRC_BIT|
      VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,VK_IMAGE_ASPECT_COLOR_BIT,&ceiling));
- if(aa)aa=create_resolve(&resolve,rt,AAssetManager_fromJava(env,assets),stereo?eye:gaze,size,images,count,&ceiling);
+ if(aa)aa=create_resolve(&resolve,rt,AAssetManager_fromJava(env,assets),detailEyes,size,images,count,&ceiling);
  LOG("Stage gaze SSAA=%d AF=%.0f atlas=%ux%u images=%u",aa,af,size.width,size.height,count);
  jclass clazz=(*env)->GetObjectClass(env,obj);
  jmethodID pose=(*env)->GetMethodID(env,clazz,"pose","()[F"),first=(*env)->GetMethodID(env,clazz,"firstFrame","()V");
@@ -278,13 +291,13 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_HorizonStage_render(
  jmethodID sampleGaze=(*env)->GetMethodID(env,clazz,"sampleGaze","()[F");
  jmethodID thermalLevel=(*env)->GetMethodID(env,clazz,"thermalLevel","()I");
  REQ(pose&&first&&active&&sampleGaze&&thermalLevel);
- if(aa && !make_image(rt,BASE_LIMIT,BASE_LIMIT,1,1,12,3,fmt,usage|VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+ if(aa && !make_image(rt,BASE_LIMIT,BASE_LIMIT,1,1,HISTORY_LAYERS,3,fmt,usage|VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                       VK_IMAGE_ASPECT_COLOR_BIT,&history.storage))drop_image(rt,&history.storage);
  LOG("independent stereo base=%d",history.storage.image!=VK_NULL_HANDLE);
  VkCommandBuffer cmd=rt->cmd;VkCommandBufferBeginInfo begin={VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
  VK(vkBeginCommandBuffer(cmd,&begin));
  if(history.storage.image)barrier(cmd,history.storage.image,VK_IMAGE_LAYOUT_UNDEFINED,
-     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,0,VK_ACCESS_TRANSFER_READ_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,12);
+     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,0,VK_ACCESS_TRANSFER_READ_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,HISTORY_LAYERS);
  barrier(cmd,ceiling.image,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
   0,VK_ACCESS_TRANSFER_WRITE_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,1);
  for(int e=0;e<2-stereo;e++){
@@ -361,7 +374,10 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_HorizonStage_render(
    // Reuse only rear faces with a safety margin. Recheck orientation every frame.
    float facing=component(head+6,axes[f][2]);
    float ttl=facing<-.55f?1.f:facing<-.43f?.25f:0.f;
-   if(initialized[idx]&&f!=primary&&ttl>0&&time-updated[idx][f]<ttl)skipped++;
+   // Do not refresh an entirely hidden face on a timer. Keep its actual
+   // timestamp: turning back must immediately refresh an expired image.
+   int hidden=cache && facing<-.55f && behind_head(f,head);
+   if(initialized[idx]&&f!=primary&&ttl>0&&(hidden||time-updated[idx][f]<ttl))skipped++;
    else mask|=1<<f;
   }
   // Finish all base faces before compositing any crops. One late gaze
@@ -478,7 +494,7 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_HorizonStage_render(
      float projected=(m[r]*dir[0]+m[4+r]*dir[1]+m[8+r]*dir[2])/w;
      focus[r]=.5f+.5f*(float)side/high*fminf(3.f,fmaxf(-3.f,projected));
     }
-    REQ(vk_runtime_draw(rt,e,detail&&!stereo?1:0,(VkExtent2D){side,side},m,p,view,time,night?1.f:0.f,1,1,focus));
+    REQ(vk_runtime_draw(rt,e,detail&&separate,(VkExtent2D){side,side},m,p,view,time,night?1.f:0.f,1,1,focus));
    }
    // The runtime leaves the stereo command buffer open in Stage mode.
    if(firstDraw){
@@ -486,14 +502,18 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_HorizonStage_render(
     firstDraw=0;
    }
    if(detail){
-    resolve_pair(&resolve,cmd,target,face==2?16:idx,stereo?eye:gaze,x+box.left,top+box.top,stride,
+    resolve_pair(&resolve,cmd,target,face==2?16:idx,detailEyes,x+box.left,top+box.top,stride,
                  box.width,offset,tile,box.left,box.top);
-   }else for(int e=0;e<2;e++){
-    if(!stereo||!e)barrier(cmd,eye[e].image,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,1+stereo);
-    if(retain)save_eye(cmd,&history,eye[e].image,stereo*e,face,e,side,offset);
-    int y=e*stride+top;
-    project_base(cmd,eye[e].image,stereo*e,target,x,y,tile,offset,side,cells);
-    if(!stereo||e)barrier(cmd,eye[e].image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,1+stereo);
+   }else{
+    VkImage saved=retain?history.storage.image:VK_NULL_HANDLE;
+    int slot=retain?history_slot(face,primary):0;
+    pair_layout(cmd,eye,saved,slot,0);
+    for(int e=0;e<2;e++){
+     if(retain)save_eye(cmd,&history,eye[e].image,stereo*e,slot,e,side,offset);
+     int y=e*stride+top;
+     project_base(cmd,eye[e].image,stereo*e,target,x,y,tile,offset,side,cells);
+    }
+    pair_layout(cmd,eye,saved,slot,1);
    }
    if(!detail){
     if(retain){
@@ -510,7 +530,8 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_HorizonStage_render(
      int left=f==4||f==2?0:f<2?n:n+n/2;
      int upper=f==1||f==3?n/2:0;
      VkImage dst=f==2?ceiling.image:images[idx];
-     for(int e=0;e<2;e++)project_base(cmd,history.storage.image,2*f+e,dst,
+     int slot=history_slot(f,primary);
+     for(int e=0;e<2;e++)project_base(cmd,history.storage.image,2*slot+e,dst,
           left,upper+e*(f==2?span:n),span,0,history.key[f]/2,65535);
      if(f==2)scatter_ceiling(cmd,dst,images[idx],n);
     }
@@ -524,6 +545,14 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_HorizonStage_render(
    }
    if(!mask&&!detail&&aa&&!sampled){
     sampled=1;
+    // On a tracked frame, let the last base projection finish before
+    // latching gaze. Otherwise its entire GPU time ages the HD position.
+    // This moves the existing fence wait; pose and scene time stay fixed.
+    int latchAfterBase=tracked||held;
+    if(latchAfterBase){
+     VK(vkEndCommandBuffer(cmd));
+     REQ(submit_wait(rt));
+    }
     jfloatArray latest=(*env)->CallObjectMethod(env,obj,sampleGaze);
     REQ(latest);
     float ray[3];
@@ -546,6 +575,15 @@ JNIEXPORT jint JNICALL Java_local_pico_horizon_HorizonStage_render(
     // A skipped rear face can become visible after a very large saccade.
     mask=detailMask&(reused|~drawn);
     history.valid&=~mask;
+    if(latchAfterBase){
+     if(detailMask){
+      rt->bank^=1;
+      continue;
+     }
+     // No valid crop: only the atlas transition remains to be recorded.
+     VK(vkResetCommandBuffer(cmd,0));
+     VK(vkBeginCommandBuffer(cmd,&begin));
+    }
    }
    if(!mask&&(detail||!detailMask))barrier(cmd,images[idx],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,0,VK_IMAGE_ASPECT_COLOR_BIT,1,1);
    VK(vkEndCommandBuffer(cmd));

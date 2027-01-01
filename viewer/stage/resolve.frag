@@ -29,7 +29,9 @@ void main(){
     float radius=.24*float(side);
     vec2 corner=max(vec2(radius)-dist,vec2(0.));
     float edge=min(min(dist.x,dist.y),radius-length(corner));
-    color=vec4(c,smoothstep(0.,.19*float(side),edge));
+    // Keep the gradual seam, but blend less of the upscaled base into
+    // the mid-field. The SSAA footprint and crop size stay unchanged.
+    color=vec4(c,smoothstep(0.,.15*float(side),edge));
     if(any(lessThan(p,vec2(1.25)))||any(greaterThan(p,vec2(float(side)-1.25))))return;
     mediump vec3 n=textureLodOffset(src,pos,0.,ivec2(0,-2)).rgb;
     mediump vec3 s=textureLodOffset(src,pos,0.,ivec2(0,2)).rgb;
@@ -38,18 +40,23 @@ void main(){
     mediump vec3 lo=min(c,min(min(n,s),min(w,e)));
     mediump vec3 hi=max(c,max(max(n,s),max(w,e)));
     mediump float span=luma(hi-lo);
-    // Restore local contrast on textures, not on hard silhouettes.
-    mediump vec3 detail=c-.25*(n+s+w+e);
-    mediump vec3 sharp=clamp(c+clamp(.46*detail,vec3(-.025),vec3(.025)),lo,hi);
-    color.rgb=mix(sharp,c,smoothstep(.065,.18,span));
+    // Recover low-contrast texture detail without amplifying near-flat
+    // quantization noise or sharpening hard silhouettes. No extra taps.
+    if(span<.18){
+        mediump vec3 detail=c-.25*(n+s+w+e);
+        mediump float gain=.46+.22*smoothstep(.012,.04,span)*(1.-smoothstep(.065,.12,span));
+        mediump vec3 sharp=clamp(c+clamp(gain*detail,vec3(-.025),vec3(.025)),lo,hi);
+        color.rgb=mix(sharp,c,smoothstep(.065,.18,span));
+    }
     // Coverage reconstruction along oblique silhouettes. Do not filter
     // across the edge or touch a local extremum (isolated leaf / fine line).
     if(span>.08){
         vec2 gradient=vec2(luma(e-w),luma(s-n));
         float length2=dot(gradient,gradient);
         float center=luma(c);
-        float margin=min(center-min(min(luma(e),luma(w)),min(luma(n),luma(s))),
-                         max(max(luma(e),luma(w)),max(luma(n),luma(s)))-center);
+        vec4 levels=vec4(luma(e),luma(w),luma(n),luma(s));
+        vec2 low=min(levels.xy,levels.zw),high=max(levels.xy,levels.zw);
+        float margin=min(center-min(low.x,low.y),max(high.x,high.y)-center);
         if(length2>.01 && margin>.01){
             vec2 along=vec2(-gradient.y,gradient.x)*inversesqrt(length2)*texel;
             mediump vec3 side=.5*(textureLod(src,pos+along,0.).rgb+textureLod(src,pos-along,0.).rgb);

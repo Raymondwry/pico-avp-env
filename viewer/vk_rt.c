@@ -261,8 +261,20 @@ static int make_image(VkRuntime *rt, uint32_t width, uint32_t height, uint32_t d
     uint32_t type = find_memory(rt->gpu, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (type == UINT32_MAX) type = find_memory(rt->gpu, req.memoryTypeBits, 0);
     VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type };
-    if (vkAllocateMemory(rt->device, &alloc, NULL, &out->memory) != VK_SUCCESS) return 0;
-    vkBindImageMemory(rt->device, out->image, out->memory, 0);
+    // Tile-local attachments do not need permanent backing between passes.
+    // Keep the regular allocation path if lazy heaps are absent or full.
+    if (rt->stage_output && (usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) {
+        uint32_t lazy = find_memory(rt->gpu, req.memoryTypeBits, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+        if (lazy != UINT32_MAX) alloc.memoryTypeIndex = lazy;
+    }
+    if (vkAllocateMemory(rt->device, &alloc, NULL, &out->memory) != VK_SUCCESS) {
+        if (alloc.memoryTypeIndex == type) return 0;
+        alloc.memoryTypeIndex = type;
+        if (vkAllocateMemory(rt->device, &alloc, NULL, &out->memory) != VK_SUCCESS) return 0;
+    }
+    if (vkBindImageMemory(rt->device, out->image, out->memory, 0) != VK_SUCCESS) return 0;
+    if (alloc.memoryTypeIndex != type)
+        LOG("Stage lazy attachment format=%d bytes=%llu",format,(unsigned long long)req.size);
     VkImageViewCreateInfo view = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = out->image,
@@ -918,7 +930,10 @@ int vk_runtime_resize(VkRuntime *rt, int eye, uint32_t width, uint32_t height, u
     VkImageUsageFlags hdr_usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
         (rt->tile_hdr ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT);
     if (!rt->direct && !make_image(rt, width, height, 1, 1, rt->mv?2:1, rt->mv?3:0, VK_FORMAT_R16G16B16A16_SFLOAT, hdr_usage, VK_IMAGE_ASPECT_COLOR_BIT, &dst->color)) return 0;
-    if (!make_image(rt, width, height, 1, 1, rt->mv?2:1, rt->mv?3:0, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|(rt->keep_depth?VK_IMAGE_USAGE_TRANSFER_SRC_BIT:0), VK_IMAGE_ASPECT_DEPTH_BIT, &dst->depth)) return 0;
+    VkImageUsageFlags depth_usage=VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if(rt->keep_depth)depth_usage|=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    else if(rt->stage_output && rt->tile_hdr)depth_usage|=VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    if (!make_image(rt, width, height, 1, 1, rt->mv?2:1, rt->mv?3:0, VK_FORMAT_D32_SFLOAT, depth_usage, VK_IMAGE_ASPECT_DEPTH_BIT, &dst->depth)) return 0;
     if(rt->rates&&!rate_image(rt,dst))return 0;
     VkImageView scene_views[4] = { dst->color.view, dst->depth.view,dst->rate.view };
     VkFramebufferCreateInfo scene_fb = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rt->scene_pass, .attachmentCount = rt->rates?3:2, .pAttachments = scene_views, .width = width, .height = height, .layers = 1 };

@@ -101,18 +101,43 @@ static void project_base(VkCommandBuffer cmd,VkImage src,int layer,VkImage atlas
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,count,regions,VK_FILTER_LINEAR);
 }
 
+// Both eyes are complete before either is consumed. Transition them together
+// with their destination, including only the affected history layers.
+static VkImageMemoryBarrier pair_change(VkImage image,int layer,int count,int restore,
+                                       VkImageLayout from,VkImageLayout to,VkAccessFlags before,VkAccessFlags after){
+ return (VkImageMemoryBarrier){.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+    .srcAccessMask=restore?after:before,.dstAccessMask=restore?before:after,
+    .oldLayout=restore?to:from,.newLayout=restore?from:to,
+    .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+    .image=image,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,layer,count}};
+}
+
+static void pair_layout(VkCommandBuffer cmd,Image eye[2],VkImage dst,int slot,int restore){
+ int layered=eye[0].image==eye[1].image;
+ int detail=slot<0,count=0;
+ VkImageMemoryBarrier changes[3];
+ for(int e=0;e<2-layered;e++)
+  changes[count++]=pair_change(eye[e].image,0,1+layered,restore,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      detail?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,detail?VK_ACCESS_SHADER_READ_BIT:VK_ACCESS_TRANSFER_READ_BIT);
+ if(detail)
+  changes[count++]=pair_change(dst,0,1,restore,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+ else if(dst)
+  changes[count++]=pair_change(dst,2*slot,2,restore,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+ vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                      0,0,NULL,0,NULL,count,changes);
+}
+
 static void resolve_pair(Resolve *r,VkCommandBuffer cmd,VkImage atlas,int idx,Image eye[2],
                          int x,int top,int stride,int side,int offset,int tile,int left,int upper){
- barrier(cmd,atlas,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-         VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,1);
- int layered=eye[0].image==eye[1].image;
+ pair_layout(cmd,eye,atlas,-1,0);
  int u=atlas_pixel(left,tile),v=atlas_pixel(upper,tile);
  int width=atlas_pixel(left+side,tile)-u,height=atlas_pixel(upper+side,tile)-v;
  x+=u-left;
  top+=v-upper;
  for(int e=0;e<2;e++){
-  if(!layered||!e)barrier(cmd,eye[e].image,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,1+layered);
   int y=top+e*stride;
   VkRect2D rect={{x,y},{width,height}};
   VkViewport viewport={x,y,width,height,0,1};
@@ -126,11 +151,8 @@ static void resolve_pair(Resolve *r,VkCommandBuffer cmd,VkImage atlas,int idx,Im
   vkCmdPushConstants(cmd,r->layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(region),region);
   vkCmdDraw(cmd,3,1,0,0);
   vkCmdEndRenderPass(cmd);
-  if(!layered||e)barrier(cmd,eye[e].image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-          VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,1+layered);
  }
- barrier(cmd,atlas,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,VK_IMAGE_ASPECT_COLOR_BIT,1,1);
+ pair_layout(cmd,eye,atlas,-1,1);
 }
 
 static void destroy_resolve(Resolve *r,VkDevice d){
