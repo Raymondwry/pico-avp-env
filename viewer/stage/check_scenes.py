@@ -42,8 +42,35 @@ def verify_eyes(image, seen):
     with Image.open(image) as pair:
         if pair.size != (1280, 2560):
             raise ValueError(f"Invalid capture dimensions: {image}")
+        # Test core coverage independently from scene content. A uniform
+        # surface can occupy the entire center of a valid stereo capture.
+        slot = None
         for y in (0, 1280):
-            eye = pair.crop((0, y, 1280, y + 1280)).convert("RGB")
+            if "A" in pair.getbands():
+                alpha = pair.getchannel("A")
+                centers = [alpha.getpixel((640, y + 320 + 640 * i)) for i in range(2)]
+                if sorted(centers) != [0, 255]:
+                    raise ValueError(f"Invalid gaze plane coverage at {image}: {centers}")
+                current = centers.index(255)
+                if slot is not None and slot != current:
+                    raise ValueError(f"Stereo planes out of sync at {image}")
+                slot = current
+                top = y + 640 * slot
+                # The 1680-wide patch occupies 1680/1728 of the slot.
+                # Verify the opaque diagonals as well as the central axes.
+                core = (280, top + 140, 1000, top + 500)
+                if alpha.crop(core).getextrema() != (255, 255):
+                    raise ValueError(f"Transparent gaze core at {image} y={y}")
+                if not all(0 < alpha.getpixel((x, top + row)) < 255
+                           for x in (160, 1120) for row in (80, 560)):
+                    raise ValueError(f"Clipped gaze feather at {image} y={y}")
+                if any(alpha.getpixel((x, top + row))
+                       for x, row in ((8, 320), (1271, 320), (640, 4), (640, 635))):
+                    raise ValueError(f"Nontransparent gaze guard at {image} y={y}")
+                box = (0, top, 1280, top + 640)
+            else:
+                box = (0, y, 1280, y + 1280)
+            eye = pair.crop(box).convert("RGB")
             if all(low == high for low, high in eye.getextrema()):
                 raise ValueError(f"Blank eye at {image} y={y}")
             digest = hashlib.sha256(eye.tobytes()).digest()

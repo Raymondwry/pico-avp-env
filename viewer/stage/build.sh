@@ -39,9 +39,14 @@ with zipfile.ZipFile(sys.argv[1],'a',allowZip64=False) as dst,zipfile.ZipFile('H
   if item.filename.startswith(('assets/maps/', 'assets/scene/')) and item.filename.split('/')[2] in keys:
    continue
   if item.filename.startswith('assets/'):copy(src,dst,item)
+ for mode in ('day','night'):
+  for shader in sorted((Path(sys.argv[2])/'assets/vk'/mode).glob('*.frag.spv')):
+   dst.write(shader,shader.relative_to(sys.argv[2]),compress_type=zipfile.ZIP_STORED)
  for key in keys+['Wolf','Yak']:
   dst.getinfo(f'assets/ui/{key}.jpg')
   dst.getinfo(f'assets/vk/{key}/draws.bin')
+  marker=Path(sys.argv[2])/f'assets/vk/{key}/static'
+  if marker.is_file():dst.write(marker,marker.relative_to(sys.argv[2]))
   if key in ('Wolf','Yak'):
    dst.getinfo(f'assets/scene/{key}/scene.json')
    dst.getinfo(f'assets/maps/{key}/'+'Sky.ktx')

@@ -131,7 +131,7 @@ internal object Home {
 
     class Panel(
         activity: ComponentActivity, apps: Boolean, initialLevel: Int, select: Consumer<String>,
-        minimize: Runnable, dismiss: Runnable
+        minimize: Runnable, dismiss: Runnable, launch: Consumer<Intent>
     ) {
         var level by mutableIntStateOf(initialLevel)
         var showingApps by mutableStateOf(apps)
@@ -160,7 +160,7 @@ internal object Home {
                             Target(Modifier.size(48.dp, 44.dp), "关闭控制面板", 20.dp,
                                 Color.Transparent, dismiss::run, 1.1f) { Label("×", 24) }
                         }
-                        if (showingApps) Apps() else {
+                        if (showingApps) Apps(launch) else {
                             for (row in names.indices step 4) {
                                 Row(Modifier.weight(1f)) {
                                     for (i in row until row + 4) {
@@ -259,7 +259,7 @@ internal object Home {
         }
     }
 
-    @Composable private fun Apps() {
+    @Composable private fun Apps(launch: Consumer<Intent>) {
         val context = LocalContext.current
         var message by remember { mutableStateOf("正在读取应用…") }
         var apps by remember { mutableStateOf(emptyList<App>()) }
@@ -282,7 +282,7 @@ internal object Home {
             items(apps) { app ->
                 Target(Modifier.height(120.dp), app.name, 18.dp, Color(0xff1c2c39), {
                     try {
-                        context.startActivity(Intent.makeMainActivity(app.component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        launch.accept(Intent.makeMainActivity(app.component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     } catch (error: RuntimeException) {
                         if (error !is ActivityNotFoundException && error !is SecurityException) throw error
                         Toast.makeText(context, "无法打开该应用", Toast.LENGTH_SHORT).show()

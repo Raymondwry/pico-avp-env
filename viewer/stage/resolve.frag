@@ -4,35 +4,29 @@ precision highp int;
 layout(location=0) in vec2 uv;
 layout(location=0) out vec4 color;
 layout(binding=0) uniform sampler2D src;
-layout(push_constant) uniform Region { int side; int offset; int tile; int left; int upper; int width; int height; };
+layout(push_constant) uniform Region { int width; float axisX; float axisY; float stretch; };
 
 mediump float luma(mediump vec3 c){return dot(c,vec3(.25,.625,.125));}
 void main(){
-    // Invert the mesh UV mapping in projected pixels. Keep the feather
-    // and stereo crop in the original projection, including across knots.
-    vec2 a=vec2(left,upper),b=vec2(tile-side)-a;
-    float t=float(tile);
-    vec2 start=.75*a+.5*clamp(a-.25*t,0.,.5*t);
-    vec2 q=start+floor(uv*vec2(width,height))+.5;
-    vec2 p=(q-clamp(q-.1875*t,0.,.625*t)*.4)/.75-a;
+    // One rectilinear full-rate pass at the old front-center sampling
+    // density, independent of the number and orientation of base faces.
+    float side=float(textureSize(src,0).x)*.5;
+    vec2 p=(floor(uv*float(width))+.5)*side/float(width);
+    // Fade each edge independently, with a transparent guard even during
+    // motion. Preserve the full-density core along the tracking direction.
+    vec2 edge=abs(p/side-.5);
+    // resolve_pair scissors the transparent guard; the slot clears to zero.
+    vec2 core=.295/(1.-abs(vec2(axisX,axisY))*stretch);
+    vec2 weight=1.-smoothstep(core,vec2(.495),edge);
+    float opacity=weight.x*weight.y;
     vec2 texel=1./vec2(textureSize(src,0));
-    vec2 pos=(p*2.+float(offset))*texel;
-    // Match the 2x2 reconstruction footprint to the local projection slope.
-    vec2 slope=step(abs(q-.5*t),vec2(.3125*t));
-    vec2 tap=mix(vec2(2./3.),vec2(.4),slope)*texel;
-    tap=min(tap,max(vec2(0.),2.*min(p,vec2(side)-p)-.5)*texel);
+    vec2 pos=p*2.*texel;
+    // The .495 guard above leaves >13 source texels at 2688 px.
+    vec2 tap=.4*texel;
     mediump vec3 c=.25*(textureLod(src,pos+tap,0.).rgb+textureLod(src,pos-tap,0.).rgb
                +textureLod(src,pos+vec2(tap.x,-tap.y),0.).rgb
                +textureLod(src,pos+vec2(-tap.x,tap.y),0.).rgb);
-    vec2 dist=min(p+step(a,vec2(0.))*side,vec2(side)-p+step(b,vec2(0.))*side);
-    // Smooth the corner of the feather without fading shared cube edges.
-    float radius=.24*float(side);
-    vec2 corner=max(vec2(radius)-dist,vec2(0.));
-    float edge=min(min(dist.x,dist.y),radius-length(corner));
-    // Keep the gradual seam, but blend less of the upscaled base into
-    // the mid-field. The SSAA footprint and crop size stay unchanged.
-    color=vec4(c,smoothstep(0.,.15*float(side),edge));
-    if(any(lessThan(p,vec2(1.25)))||any(greaterThan(p,vec2(float(side)-1.25))))return;
+    color=vec4(c,opacity);
     mediump vec3 n=textureLodOffset(src,pos,0.,ivec2(0,-2)).rgb;
     mediump vec3 s=textureLodOffset(src,pos,0.,ivec2(0,2)).rgb;
     mediump vec3 w=textureLodOffset(src,pos,0.,ivec2(-2,0)).rgb;

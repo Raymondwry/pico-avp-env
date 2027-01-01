@@ -5,24 +5,21 @@ typedef struct {
  VkRenderPass pass;
  VkDescriptorPool pool;
  VkDescriptorSet set[2];
- VkImageView views[17];
- VkFramebuffer fb[17];
+ VkImageView views[16];
+ VkFramebuffer fb[16];
 } Resolve;
 
 static int create_resolve(Resolve *r,VkRuntime *rt,AAssetManager *assets,Image eye[2],
-                          VkExtent2D size,VkImage *images,uint32_t count,const Image *ceiling){
+                          VkExtent2D size,VkImage *images,uint32_t count){
  VkDevice d=rt->device;
  VkAttachmentDescription attachment={.format=rt->swap_format,.samples=VK_SAMPLE_COUNT_1_BIT,
-  .loadOp=VK_ATTACHMENT_LOAD_OP_LOAD,.storeOp=VK_ATTACHMENT_STORE_OP_STORE,
+  .loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR,.storeOp=VK_ATTACHMENT_STORE_OP_STORE,
   .stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE,.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE,
   .initialLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,.finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
  VkAttachmentReference ref={0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
  VkSubpassDescription sub={.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS,.colorAttachmentCount=1,.pColorAttachments=&ref};
  VkRenderPassCreateInfo pass={VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,0,0,1,&attachment,1,&sub};
  if(vkCreateRenderPass(d,&pass,0,&r->pass)!=VK_SUCCESS)return 0;
- VkFramebufferCreateInfo ceilingFB={VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,0,0,r->pass,1,
-     &ceiling->view,ceiling->width,ceiling->height,1};
- if(vkCreateFramebuffer(d,&ceilingFB,0,&r->fb[16])!=VK_SUCCESS)return 0;
  for(uint32_t i=0;i<count;i++){
   VkImageViewCreateInfo view={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=images[i],
    .viewType=VK_IMAGE_VIEW_TYPE_2D,.format=rt->swap_format,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
@@ -41,7 +38,7 @@ static int create_resolve(Resolve *r,VkRuntime *rt,AAssetManager *assets,Image e
   VkWriteDescriptorSet write={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,0,r->set[e],0,0,1,entries.type,&image};
   vkUpdateDescriptorSets(d,1,&write,0,0);
  }
- VkPushConstantRange push={VK_SHADER_STAGE_FRAGMENT_BIT,0,28};
+ VkPushConstantRange push={VK_SHADER_STAGE_FRAGMENT_BIT,0,16};
  VkPipelineLayoutCreateInfo layout={VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,0,0,1,layouts,1,&push};
  if(vkCreatePipelineLayout(d,&layout,0,&r->layout)!=VK_SUCCESS)return 0;
  VkShaderModule frag=load_module(rt,assets,"resolve.spv");
@@ -54,9 +51,8 @@ static int create_resolve(Resolve *r,VkRuntime *rt,AAssetManager *assets,Image e
  VkPipelineViewportStateCreateInfo vp={.sType=VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,.viewportCount=1,.scissorCount=1};
  VkPipelineRasterizationStateCreateInfo rs={.sType=VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,.lineWidth=1};
  VkPipelineMultisampleStateCreateInfo ms={.sType=VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT};
- VkPipelineColorBlendAttachmentState blend={.blendEnable=VK_TRUE,.colorWriteMask=15,
-  .srcColorBlendFactor=VK_BLEND_FACTOR_SRC_ALPHA,.dstColorBlendFactor=VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-  .srcAlphaBlendFactor=VK_BLEND_FACTOR_ONE,.dstAlphaBlendFactor=VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA};
+ // Write straight RGBA; the transparent Stage material applies opacity.
+ VkPipelineColorBlendAttachmentState blend={.colorWriteMask=15,.blendEnable=VK_FALSE};
  VkPipelineColorBlendStateCreateInfo cb={.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,.attachmentCount=1,.pAttachments=&blend};
  VkDynamicState states[]={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR};
  VkPipelineDynamicStateCreateInfo dyn={VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,0,0,2,states};
@@ -76,25 +72,37 @@ static int atlas_pixel(int p,int tile){
  return (10*p-tile)/8;
 }
 
+// A quarter maps to either 324 or 540 atlas texels, both divisible by 9.
+// Split it 4:5 only if both source offsets are integral as well.
+static int cell_grid(int side){return (side-4)%36==0?8:4;}
+static int cell_pos(int i,int grid){return grid==8?9*(i/2)+4*(i%2):9*i;}
+
 static void project_base(VkCommandBuffer cmd,VkImage src,int layer,VkImage atlas,
-                         int x,int y,int tile,int offset,int side,unsigned mask){
- VkImageBlit regions[16];
+                         int x,int y,int tile,int offset,int side,uint64_t mask){
+ VkImageBlit regions[64];
  unsigned count=0;
  int border=side<tile?2:0;
  int span=side-2*border;
- // Keep a single center blit when both halves have the same coverage.
- int xs[]={0,1,3,4,4},ys[]={0,1,3,4,4},nx=3,ny=3;
- if((mask^(mask>>1))&0x2222){xs[2]=2;xs[3]=3;nx=4;}
- if((mask^(mask>>4))&0x00f0){ys[2]=2;ys[3]=3;ny=4;}
- for(int j=0;j<ny;j++)for(int i=0;i<nx;i++){
-  if(!(mask&(1u<<(4*ys[j]+xs[i]))))continue;
+ // Merge adjacent cells unless coverage or projection slope changes.
+ int grid=cell_grid(side),ys[9]={0},ny=0;
+ for(int i=1;i<grid;i++){
+  int knot=i==grid/4 || i==3*grid/4;
+  if(knot || ((mask^(mask>>grid))&(((UINT64_C(1)<<grid)-1)<<(grid*(i-1)))))ys[++ny]=i;
+ }
+ ys[++ny]=grid;
+ // A cut in one row must not split unrelated runs in another row.
+ for(int j=0;j<ny;j++)for(int i=0;i<grid;){
+  unsigned row=(unsigned)(mask>>(grid*ys[j]));
+  int start=i++;
+  if(!(row&(1u<<start)))continue;
+  while(i<grid && i!=grid/4 && i!=3*grid/4 && (row&(1u<<i)))i++;
   VkImageBlit *r=&regions[count++];
   *r=(VkImageBlit){.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,layer,1},
                    .dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}};
   for(int k=0;k<2;k++){
-   int u=xs[i+k],v=ys[j+k];
-   r->srcOffsets[k]=(VkOffset3D){offset+border+u*span/4,offset+border+v*span/4,k};
-   r->dstOffsets[k]=(VkOffset3D){x+atlas_pixel(u*tile/4,tile),y+atlas_pixel(v*tile/4,tile),k};
+   int u=cell_pos(k?i:start,grid),v=cell_pos(ys[j+k],grid);
+   r->srcOffsets[k]=(VkOffset3D){offset+border+u*span/36,offset+border+v*span/36,k};
+   r->dstOffsets[k]=(VkOffset3D){x+atlas_pixel(u*tile/36,tile),y+atlas_pixel(v*tile/36,tile),k};
   }
  }
  vkCmdBlitImage(cmd,src,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,atlas,
@@ -131,24 +139,29 @@ static void pair_layout(VkCommandBuffer cmd,Image eye[2],VkImage dst,int slot,in
 }
 
 static void resolve_pair(Resolve *r,VkCommandBuffer cmd,VkImage atlas,int idx,Image eye[2],
-                         int x,int top,int stride,int side,int offset,int tile,int left,int upper){
+                         int tile,int slot,int clearBoth,const float *motion){
+ // Only the transparent column is redrawn. When a recycled image switches
+ // slots, clear its old slot as part of the same stereo submission.
  pair_layout(cmd,eye,atlas,-1,0);
- int u=atlas_pixel(left,tile),v=atlas_pixel(upper,tile);
- int width=atlas_pixel(left+side,tile)-u,height=atlas_pixel(upper+side,tile)-v;
- x+=u-left;
- top+=v-upper;
+ int x=3*tile,width=1680;
+ VkClearValue zero={0};
  for(int e=0;e<2;e++){
-  int y=top+e*stride;
-  VkRect2D rect={{x,y},{width,height}};
-  VkViewport viewport={x,y,width,height,0,1};
-  VkRenderPassBeginInfo pass={VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,0,r->pass,r->fb[idx],rect};
+  int top=e*2*tile;
+  int y=top+slot*tile;
+  VkRect2D rect={{x,clearBoth?top:y},{tile,clearBoth?2*tile:tile}};
+  VkViewport viewport={x+24,y+24,width,width,0,1};
+  // Pixel centers 0.5..7.5 lie outside the .495 feather (8.4 px).
+  // The render pass still clears the entire slot, including the old plane.
+  int guard=width/200;
+  VkRect2D visible={{x+24+guard,y+24+guard},{width-2*guard,width-2*guard}};
+  VkRenderPassBeginInfo pass={VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,0,r->pass,r->fb[idx],rect,1,&zero};
   vkCmdBeginRenderPass(cmd,&pass,VK_SUBPASS_CONTENTS_INLINE);
   vkCmdSetViewport(cmd,0,1,&viewport);
-  vkCmdSetScissor(cmd,0,1,&rect);
+  vkCmdSetScissor(cmd,0,1,&visible);
   vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,r->pipeline);
   vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,r->layout,0,1,&r->set[e],0,0);
-  int region[]={side,offset,tile,left,upper,width,height};
-  vkCmdPushConstants(cmd,r->layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(region),region);
+  struct {int width;float x,y,stretch;} region={width,motion[0],motion[1],motion[2]};
+  vkCmdPushConstants(cmd,r->layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(region),&region);
   vkCmdDraw(cmd,3,1,0,0);
   vkCmdEndRenderPass(cmd);
  }
@@ -159,7 +172,7 @@ static void destroy_resolve(Resolve *r,VkDevice d){
  vkDestroyPipeline(d,r->pipeline,0);
  vkDestroyPipelineLayout(d,r->layout,0);
  vkDestroyDescriptorPool(d,r->pool,0);
- for(int i=0;i<17;i++){
+ for(int i=0;i<16;i++){
   vkDestroyFramebuffer(d,r->fb[i],0);
   vkDestroyImageView(d,r->views[i],0);
  }

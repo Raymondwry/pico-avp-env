@@ -86,6 +86,24 @@ public final class StagePanel {
         private StagePanel owner;
         private Home.Panel panel;
 
+        private void minimize() {
+            if (SpatialContainerManager.minimizeWindowContainer(NAME, null)) owner.visible = false;
+        }
+
+        private void launchApp(android.content.Intent intent) {
+            if (owner == null || owner.window != this || isFinishing()) return;
+            // Launch from the spatial window, not the fullscreen Stage. Keep
+            // the panel available if Android rejects the requested activity.
+            owner.stage.setLaunching(true);
+            try {
+                startActivity(intent);
+            } catch (RuntimeException error) {
+                owner.stage.setLaunching(false);
+                throw error;
+            }
+            minimize();
+        }
+
         @Override protected void onCreate(Bundle saved) {
             super.onCreate(saved);
             owner = ((StageApp) getApplication()).controls;
@@ -96,9 +114,8 @@ public final class StagePanel {
             }
             owner.openingUntil = 0;
             owner.window = this;
-            panel = new Home.Panel(this, owner.apps, owner.immersion, owner.select, () -> {
-                if (SpatialContainerManager.minimizeWindowContainer(NAME, null)) owner.visible = false;
-            }, owner::hide);
+            panel = new Home.Panel(this, owner.apps, owner.immersion, owner.select,
+                    this::minimize, owner::hide, this::launchApp);
             // Keep the 4-column layout and its hit targets aligned even at the
             // smallest window size. The system owns the resize and move handles.
             FrameLayout frame = new FrameLayout(this);

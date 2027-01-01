@@ -65,7 +65,7 @@ typedef struct {
     uint16_t buffer_count;
     SlotBuf buffers[8];
     VkShaderModule vert, frag;
-    VkPipeline pipeline, bake_pipeline, cache_pipeline;
+    VkPipeline pipeline, bake_pipeline, cache_pipeline, depth_pipeline;
 } Variant;
 
 typedef struct {
@@ -96,6 +96,7 @@ typedef struct {
     int bounded;
     int cacheable; // Opaque ark_base without time-varying cloud shadows.
     uint8_t push[4][256];
+    uint8_t (*detail_push)[256];
     uint32_t index_count;
     int ready;
 } Draw;
@@ -127,6 +128,8 @@ typedef struct {
     VkImageView *views;
     VkFramebuffer *posts;
     Image color, depth, rate; Buffer tiles; int focusX,focusY,tier;
+    Image full_rate_map;
+    VkFramebuffer full_rate_fb;
     Image terrain[2];
     VkFramebuffer terrain_fb;
     VkFramebuffer scene_fb, direct[8]; VkImage images[8], rendered;
@@ -155,6 +158,11 @@ struct VkRuntime {
     int tile_hdr, mv;
     int stage_half_rate, edge_band, stage_terrain;
     uint32_t stage_frame; // One ordinal for both eyes, base faces and gaze crops.
+    int stage_detail;
+    int water_prepass;
+    uint32_t uniform_frame[2];
+    VkQueryPool stage_queries;
+    uint32_t stage_query;
     VkRect2D stage_clip; // Optional conservative bounds in the full eye target.
     int stage_output; // Stage records the atlas resolve before submitting each stereo pair.
     int full_rate; // A supersampled eye crop must never inherit coarse shading.
@@ -189,6 +197,8 @@ struct VkRuntime {
     Buffer parameters;
     float previous_tod[2];
     uint32_t *draw_list, opaque_end, list_end;
+    float sort_origin[3];
+    int sorted;
     float far_plane;
     int night;
     int loaded;
@@ -651,11 +661,23 @@ static int create_pipeline(VkRuntime *rt, Variant *variant) {
     if(rt->direct)blend_attachment.colorWriteMask=7; // Preserve the immersion alpha from the clear.
     VkPipelineFragmentShadingRateStateCreateInfoKHR rate={VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR,info.pNext,{1,1},{VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR}};
     // Evaluate animated normals and specular reflections per pixel, even outside gaze.
-    if (!strncmp(variant->name, "ark_water", 9) ||
-        (rt->stage_output && (!strncmp(variant->name,"ark_tree",8) || !strncmp(variant->name,"ark_vegetation",14))))
+    int water=!strncmp(variant->name,"ark_water",9);
+    int foliage=!strncmp(variant->name,"ark_tree",8) || !strncmp(variant->name,"ark_vegetation",14);
+    if (water || (rt->stage_output && foliage))
         rate.combinerOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
     if(rt->rates)info.pNext=&rate;
     if(vkCreateGraphicsPipelines(rt->device,VK_NULL_HANDLE,1,&info,NULL,&variant->pipeline)!=VK_SUCCESS)return 0;
+    if(rt->stage_output && !variant->state && water){
+        // Opaque water has no discard, sample mask or fragment depth output.
+        // Run the identical displacement vertex shader without color writes.
+        VkGraphicsPipelineCreateInfo pre=info;
+        pre.stageCount=1;
+        blend_attachment.colorWriteMask=0;
+        if(vkCreateGraphicsPipelines(rt->device,VK_NULL_HANDLE,1,&pre,NULL,&variant->depth_pipeline)!=VK_SUCCESS)
+            variant->depth_pipeline=VK_NULL_HANDLE;
+        else rt->water_prepass=1;
+        blend_attachment.colorWriteMask=15;
+    }
     // The single-subpass cache pass is not compatible with the two-subpass scene.
     if(rt->tile_hdr && rt->terrain_pass && !variant->state && !strncmp(variant->name,"ark_base_",9)){
         // Stage redraws terrain directly into this frame's depth buffer.
@@ -668,6 +690,8 @@ static int create_pipeline(VkRuntime *rt, Variant *variant) {
         // independent colour+depth pass so a later frame can reuse them.
         if(rt->stage_output && variant->bake_pipeline){
             info.renderPass=rt->terrain_pass;
+            // Match the live material's shading rate on the same HD map.
+            rate.combinerOps[1]=VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR;
             if(vkCreateGraphicsPipelines(rt->device,VK_NULL_HANDLE,1,&info,NULL,&variant->cache_pipeline)!=VK_SUCCESS)
                 rt->cache_failed=1;
         }
@@ -914,6 +938,8 @@ static void destroy_eye(VkRuntime *rt, Eye *eye) {
     if(eye->terrain_fb)vkDestroyFramebuffer(rt->device,eye->terrain_fb,NULL);
     for(int i=0;i<2;i++)drop_image(rt,&eye->terrain[i]);
     if (eye->scene_fb) vkDestroyFramebuffer(rt->device, eye->scene_fb, NULL);
+    if(eye->full_rate_fb)vkDestroyFramebuffer(rt->device,eye->full_rate_fb,NULL);
+    drop_image(rt,&eye->full_rate_map);
     drop_image(rt, &eye->color);
     drop_image(rt, &eye->depth); drop_image(rt,&eye->rate); drop_buffer(rt,&eye->tiles);
     memset(eye, 0, sizeof(*eye));
@@ -946,6 +972,16 @@ int vk_runtime_resize(VkRuntime *rt, int eye, uint32_t width, uint32_t height, u
             scene_views[3]=dst->views[i];
             scene_fb.attachmentCount=4;
             if(vkCreateFramebuffer(rt->device,&scene_fb,NULL,&dst->posts[i])!=VK_SUCCESS)return 0;
+            // HD uses the last output, including when diagnostics split it
+            // from the base. Keep its shading pattern identical in both modes.
+            if(rt->stage_output && i+1==image_count &&
+               make_image(rt,dst->rate.width,dst->rate.height,1,1,rt->mv?2:1,rt->mv?3:0,
+                          VK_FORMAT_R8_UINT,VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR,
+                          VK_IMAGE_ASPECT_COLOR_BIT,&dst->full_rate_map)){
+                scene_views[2]=dst->full_rate_map.view;
+                if(vkCreateFramebuffer(rt->device,&scene_fb,NULL,&dst->full_rate_fb)!=VK_SUCCESS)
+                    dst->full_rate_fb=VK_NULL_HANDLE;
+            }
             continue;
         }
         if(rt->direct){
@@ -1126,7 +1162,7 @@ static VkDeviceSize layout_parameters(VkRuntime *rt, Buffer *pool) {
 }
 
 static int load_graphs(VkRuntime *rt, AAssetManager *manager, const char *scene);
-static void fill_push(VkRuntime *rt, Draw *draw, Variant *variant, uint8_t *push,int eye);
+static void fill_push(VkRuntime *rt, Draw *draw, Variant *variant, uint8_t *push,int eye,uint32_t samplerIndex);
 
 int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scene, int night) {
     AAssetManager *manager = AAssetManager_fromJava(env, assets);
@@ -1202,6 +1238,13 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
             strcat(adapted, variant->name); strcat(adapted, ".frag.spv");
             variant->frag = load_module(rt, manager, adapted);
             if (variant->frag) LOG("linear sky adaptation %s", variant->name);
+        }
+        int day_only=!strncmp(variant->name,"ark_water",9) || !strncmp(variant->name,"ark_tree",8) ||
+                     !strncmp(variant->name,"ark_vegetation",14);
+        if(rt->stage_output && ((!night && day_only) || !strncmp(variant->name,"ark_base_",9))){
+            char specialized[160];
+            snprintf(specialized,sizeof(specialized),"vk/%s/%s.frag.spv",night?"night":"day",variant->name);
+            variant->frag=load_module(rt,manager,specialized);
         }
         if (!variant->frag) variant->frag = load_module(rt, manager, path);
         if (!variant->vert || !variant->frag || !create_pipeline(rt, variant)) { LOGE("pipeline %s", variant->name); free(pack); return 0; }
@@ -1355,7 +1398,15 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
         // bindings are fixed for this scene; the two eyes have different bases.
         if(rt->parameter_stride)memcpy((uint8_t*)draw->uniforms.mapped+rt->parameter_stride,
                                         draw->uniforms.mapped,draw->uniforms.size);
-        for(int eye=0;eye<(rt->stage_output?4:2);eye++)fill_push(rt,draw,variant,draw->push[eye],eye);
+        int water=!strncmp(variant->name,"ark_water",9);
+        if(rt->stage_output && water)draw->detail_push=malloc(sizeof(draw->push));
+        // Slot 1 is the device-max sampler. If the optional second copy
+        // cannot be allocated, preserve detail quality on both passes.
+        uint32_t samplerIndex=water && (!rt->stage_output || draw->detail_push)?2:1;
+        for(int eye=0;eye<(rt->stage_output?4:2);eye++){
+            fill_push(rt,draw,variant,draw->push[eye],eye,samplerIndex);
+            if(draw->detail_push)fill_push(rt,draw,variant,draw->detail_push[eye],eye,1);
+        }
         draw->ready = 1;
         ready++;
     }
@@ -1367,6 +1418,7 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
             uint64_t cloud=0;
             if(draw->constants_len>=448) memcpy(&cloud, draw->constants+440, 8);
             draw->cacheable=draw->ready && draw->bounded && !variant->state &&
+                (!rt->stage_output || (draw->anim_offset==0xffff && draw->frame_offset==0xffff)) &&
                 !strncmp(variant->name,"ark_base_",9) && !cloud;
             if(draw->cacheable) cached++;
             else if(draw->ready) dynamic++;
@@ -1375,7 +1427,8 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
         LOG("scene layers static=%u dynamic=%u cloud=%u", cached, dynamic, clouds);
     }
     // Keep stable source order within dome, opaque and transparent groups.
-    rt->draw_list=calloc(ready?ready:1,sizeof(uint32_t));
+    // The second half holds the shared transparent order, never the cull result.
+    rt->draw_list=calloc(ready?2u*ready:1,sizeof(uint32_t));
     if(!rt->draw_list)return 0;
     for(int group=0;group<3;group++){
         for(uint32_t i=0;i<rt->draw_count;i++){
@@ -1396,7 +1449,7 @@ int vk_runtime_load(VkRuntime *rt, JNIEnv *env, jobject assets, const char *scen
     return 1;
 }
 
-static void fill_push(VkRuntime *rt, Draw *draw, Variant *variant, uint8_t *push,int eye) {
+static void fill_push(VkRuntime *rt, Draw *draw, Variant *variant, uint8_t *push,int eye,uint32_t samplerIndex) {
     memset(push, 0, rt->push_bytes);
     for (uint16_t i = 0; i < variant->field_count; i++) {
         Field *field = &variant->fields[i];
@@ -1411,7 +1464,7 @@ static void fill_push(VkRuntime *rt, Draw *draw, Variant *variant, uint8_t *push
             }
             memcpy(push + field->offset, bounds, 8);
         } else if (field->kind == 6) {
-            uint32_t sampler = !strncmp(variant->name,"ark_water",9)?2:1;
+            uint32_t sampler = samplerIndex;
             if (field->index>=3 && field->index<=5) sampler=field->index;
             memcpy(push + field->offset, &sampler, 4);
         } else if (field->kind == 1 && field->cls == 0) {
@@ -1437,8 +1490,7 @@ static void fill_push(VkRuntime *rt, Draw *draw, Variant *variant, uint8_t *push
             }
             memcpy(push + field->offset, &id, 8);
         } else if (field->kind == 1 && field->cls == 2) {
-            uint32_t sampler = !strncmp(variant->name,"ark_water",9)?2:1;
-            memcpy(push + field->offset, &sampler, 4);
+            memcpy(push + field->offset, &samplerIndex, 4);
         }
     }
 }
@@ -1734,7 +1786,8 @@ static int allocate_terrain(VkRuntime *rt){
     if(vkAllocateDescriptorSets(rt->device,&ai,rt->terrain_sets)!=VK_SUCCESS)return 0;
     for(int e=0;e<2;e++){
         Eye *eye=&rt->eyes[e];
-        VkImageView views[3]={0,0,eye->rate.view};
+        VkImageView views[3]={0,0,rt->stage_output && eye->full_rate_fb?
+                                  eye->full_rate_map.view:eye->rate.view};
         for(int i=0;i<2;i++){
             if(!make_image(rt,eye->width,eye->height,1,1,1,0,
                 i?VK_FORMAT_D32_SFLOAT:VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -1788,6 +1841,30 @@ static int outside(const Draw *d,const float *m){
     return d->bounded && outside_box(d->low,d->high,m);
 }
 
+// Distance is measured from the head center, not an eye or projection.
+// Start from source order on every move so exact ties stay deterministic.
+static void sort_transparent(VkRuntime *rt,const float *head){
+    uint32_t *order=rt->draw_list+rt->list_end;
+    float distances[rt->draw_count+1];
+    for(uint32_t n=rt->opaque_end;n<rt->list_end;n++){
+        uint32_t i=rt->draw_list[n];
+        const Draw *d=&rt->draws[i];
+        float distance=0;
+        for(int axis=0;axis<3;axis++){
+            float center=d->bounded?.5f*(d->low[axis]+d->high[axis]):d->center[axis];
+            float delta=center-head[axis];
+            distance+=delta*delta;
+        }
+        distances[i]=distance;
+        uint32_t j=n;
+        while(j>rt->opaque_end && distances[order[j-1]]<distance){
+            order[j]=order[j-1];
+            j--;
+        }
+        order[j]=i;
+    }
+}
+
 int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D extent, const float *world_to_proj, const float *eye_pos, const float *head, float time, float time_of_day, float alpha, float gamma,const float *focus) {
     if (!rt->loaded || eye < 0 || eye > 1 || image_index >= rt->eyes[rt->mv?0:eye].image_count) return 0;
     Eye *dst = &rt->eyes[rt->mv?0:eye];
@@ -1796,15 +1873,20 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
     memcpy(((uint8_t*)rt->view.mapped+256*slot), world_to_proj, 64);
     memcpy((uint8_t *)((uint8_t*)rt->view.mapped+256*slot) + 128, eye_pos, 12);
     ((uint32_t *)((uint8_t*)rt->view.mapped+256*slot))[40] = 1;
-    if (!eye) {
-    memcpy((uint8_t *)rt->global.mapped + 256*rt->bank + 16, &time, 4);
+    // Stage shares time across all projections of a frame, but each
+    // submission bank has its own uniforms and can change resolution.
+    int resized=extent.width!=rt->uniform_extent[rt->bank].width || extent.height!=rt->uniform_extent[rt->bank].height;
+    int first=!rt->uniform_extent[rt->bank].width;
+    int changed=first || time_of_day!=rt->previous_tod[rt->bank];
+    int tick=first || !rt->stage_output || rt->uniform_frame[rt->bank]!=rt->stage_frame;
+    if (!eye && (resized || changed || tick)) {
+    rt->uniform_frame[rt->bank]=rt->stage_frame;
+    if(tick)memcpy((uint8_t *)rt->global.mapped + 256*rt->bank + 16, &time, 4);
     // A frame counter is not a 60 Hz wall clock. Keep the separate global
     // seconds uniform for continuous motion, even on variable refresh displays.
     // Water and rain advance by authored 60 Hz ticks. Drive them from wall
     // time so a 20 FPS content loop cannot stretch or hitch the motion.
     uint32_t frame_count = (uint32_t)(time * 60.0f);
-    int resized=extent.width!=rt->uniform_extent[rt->bank].width || extent.height!=rt->uniform_extent[rt->bank].height;
-    int changed=resized || time_of_day!=rt->previous_tod[rt->bank];
     rt->previous_tod[rt->bank]=time_of_day;
     rt->uniform_extent[rt->bank]=extent;
     for (uint32_t i = 0; i < rt->draw_count; i++) {
@@ -1816,6 +1898,7 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
             memcpy((uint8_t *)draw->uniforms.mapped + parameters + target, size, sizeof(size));
         }
         if (changed && draw->time_offset != 0xFFFF && draw->time_offset + 4 <= draw->uniforms.size) memcpy((uint8_t *)draw->uniforms.mapped + parameters + draw->time_offset, &time_of_day, 4);
+        if(!tick)continue;
         if (draw->anim_offset != 0xFFFF && draw->anim_offset + 4 <= draw->uniforms.size) memcpy((uint8_t *)draw->uniforms.mapped + parameters + draw->anim_offset, &time, 4);
         if (draw->frame_offset != 0xFFFF && draw->frame_offset + draw->frame_width <= draw->uniforms.size) {
             if (draw->frame_width == 2) {
@@ -1859,7 +1942,14 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
     if (!eye && vkResetCommandBuffer(rt->cmd, 0) != VK_SUCCESS) return 0;
     VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     if (!eye && vkBeginCommandBuffer(rt->cmd, &begin) != VK_SUCCESS) return 0;
-    if(rt->rates)update_rate(rt,dst,focus);
+    if(!eye && rt->stage_queries){
+        vkCmdResetQueryPool(rt->cmd,rt->stage_queries,rt->stage_query,3);
+        vkCmdWriteTimestamp(rt->cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,rt->stage_queries,rt->stage_query);
+    }
+    int fixed_rate=rt->full_rate && dst->full_rate_fb && image_index+1==dst->image_count;
+    // Preserve the original sub-tile gaze refresh after a full-rate pass.
+    if(fixed_rate && dst->tier>=0)dst->tier=10;
+    if(rt->rates && !fixed_rate)update_rate(rt,dst,focus);
     VkClearValue clears[4]={0};
     clears[0].color = (VkClearColorValue){ .float32 = { 0.02f, 0.03f, 0.05f, alpha } };
     clears[1].depthStencil = (VkClearDepthStencilValue){ rt->draw_count ? 1.0f : 0.0f, 0 };
@@ -1867,41 +1957,46 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
     VkOffset2D origin={(dst->width-extent.width)/2,(dst->height-extent.height)/2};
     scene_begin.renderArea=(VkRect2D){origin,extent};
     if(rt->tile_hdr){
-        scene_begin.framebuffer=dst->posts[image_index];
+        scene_begin.framebuffer=fixed_rate?dst->full_rate_fb:dst->posts[image_index];
         scene_begin.clearValueCount=4;
     }
     VkViewport viewport = { origin.x, origin.y, (float)extent.width, (float)extent.height, 0, 1 };
     VkRect2D scissor = { origin, extent };
+    const float *cull_matrix=world_to_proj;
+    float clipped_matrix[16];
     if(rt->stage_output && rt->stage_clip.extent.width){
         scissor=rt->stage_clip;
         scene_begin.renderArea=scissor;
+        // Cull geometry against the same subregion. Do not modify shader
+        // matrices, derivatives or viewport. Include an extra guard pixel
+        // on either side in addition to the normal world-space margin.
+        memcpy(clipped_matrix,world_to_proj,sizeof(clipped_matrix));
+        for(int axis=0;axis<2;axis++){
+            float full=axis?extent.height:extent.width;
+            float length=axis?scissor.extent.height:scissor.extent.width;
+            float start=axis?scissor.offset.y-origin.y:scissor.offset.x-origin.x;
+            float center=2.f*start+length-full;
+            for(int c=0;c<4;c++)
+                clipped_matrix[4*c+axis]=(full*world_to_proj[4*c+axis]-center*world_to_proj[4*c+3])/(length+2.f);
+        }
+        cull_matrix=clipped_matrix;
     }
     VkDeviceSize zero = 0;
     uint32_t order[rt->draw_count + 1], count = 0;
-    float distances[rt->draw_count + 1];
+    int resort=!rt->sorted || memcmp(rt->sort_origin,head,sizeof(rt->sort_origin));
+    if(resort){
+        if(rt->list_end>rt->opaque_end)sort_transparent(rt,head);
+        memcpy(rt->sort_origin,head,sizeof(rt->sort_origin));
+        rt->sorted=1;
+    }
     for(uint32_t n=0;n<rt->opaque_end;n++){
         uint32_t i=rt->draw_list[n];
-        if(!outside(&rt->draws[i],world_to_proj))order[count++]=i;
+        if(!outside(&rt->draws[i],cull_matrix))order[count++]=i;
     }
     uint32_t opaque=count;
     for(uint32_t n=rt->opaque_end;n<rt->list_end;n++){
-        uint32_t i=rt->draw_list[n];
-        Draw *d=&rt->draws[i];
-        if(outside(d,world_to_proj))continue;
-        float distance = 0;
-        for (int axis = 0; axis < 3; axis++) {
-            // Vertex density must not move a static transparent layer across adjacent layers.
-            float center = d->bounded ? 0.5f*(d->low[axis]+d->high[axis]) : d->center[axis];
-            float delta = center - head[axis];
-            distance += delta * delta;
-        }
-        distances[i] = distance;
-        uint32_t j = count++;
-        while (j > opaque && distances[order[j-1]] < distance) {
-            order[j] = order[j-1];
-            j--;
-        }
-        order[j] = i;
+        uint32_t i=rt->draw_list[rt->list_end+n];
+        if(!outside(&rt->draws[i],cull_matrix))order[count++]=i;
     }
     for(int bake=rt->cache_mode==1;bake>=0;bake--){
       VkRenderPassBeginInfo pass=scene_begin;
@@ -1916,15 +2011,18 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
       vkCmdBindDescriptorSets(rt->cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,rt->scene_layout,1,1,&rt->scene_set,0,NULL);
       VkPipeline bound=VK_NULL_HANDLE;
       int composed=0,farDepth=0;
-      // Restore cached colour and depth before any live opaque or blended draw.
-      if(!bake && rt->cache_mode==2 && rt->terrain_pipeline){
+      // Stage skips baked draws in the live pass even on a refresh frame.
+      if(!bake && (rt->cache_mode==2 || (rt->stage_output && rt->cache_mode==1)) && rt->terrain_pipeline){
           vkCmdBindPipeline(rt->cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,rt->terrain_pipeline);
           vkCmdBindDescriptorSets(rt->cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,rt->terrain_layout,0,2,&rt->terrain_sets[2*eye],0,NULL);
           vkCmdDraw(rt->cmd,3,1,0,0);
           vkCmdBindDescriptorSets(rt->cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,rt->scene_layout,1,1,&rt->scene_set,0,NULL);
           composed=1;
       }
-      for (uint32_t i = 0; i < count; i++) {
+      // Keep LEQUAL and the original color order for equal-depth surfaces.
+      int prepass=rt->water_prepass && rt->stage_detail && !rt->cache_mode;
+      for(int depthOnly=prepass;depthOnly>=0;depthOnly--)
+      for (uint32_t i = 0; i < (depthOnly?opaque:count); i++) {
         Draw *draw = &rt->draws[order[i]];
         Variant *variant = &rt->variants[draw->variant];
         if(rt->cache_mode && terrain_draw(rt,draw)){
@@ -1933,6 +2031,21 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
         int fullTerrain=rt->stage_terrain && variant->bake_pipeline && terrain_draw(rt,draw);
         VkPipeline baked=rt->stage_output && variant->cache_pipeline?variant->cache_pipeline:variant->bake_pipeline;
         VkPipeline pipeline=(bake && rt->tile_hdr)?baked:fullTerrain?variant->bake_pipeline:variant->pipeline;
+        if(depthOnly){
+            pipeline=variant->depth_pipeline;
+            if(!pipeline)continue;
+        }
+        // A mesh can straddle the frustum while every block misses it.
+        // Find the first live run before recording any Vulkan state.
+        uint32_t first=0;
+        if(draw->blocks){
+            while(first<draw->index_count){
+                const MeshBlock *b=&draw->blocks[first/BLOCK_INDICES];
+                if(!outside_box(b->low,b->high,cull_matrix))break;
+                first+=BLOCK_INDICES;
+            }
+            if(first>=draw->index_count)continue;
+        }
         if(rt->stage_output && bound!=pipeline){
             int dome=!(variant->state&1)&&!strncmp(variant->name,"ark_skydome",11);
             if(dome!=farDepth){
@@ -1943,13 +2056,13 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
             }
         }
         if(bound!=pipeline){bound=pipeline;vkCmdBindPipeline(rt->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,bound);}
-        vkCmdPushConstants(rt->cmd, rt->scene_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, rt->push_bytes, draw->push[slot]);
+        const uint8_t *push=rt->stage_detail && draw->detail_push?draw->detail_push[slot]:draw->push[slot];
+        vkCmdPushConstants(rt->cmd, rt->scene_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, rt->push_bytes, push);
         vkCmdBindVertexBuffers(rt->cmd, 0, 1, &draw->vertex.buffer, &zero);
         vkCmdBindIndexBuffer(rt->cmd, draw->index.buffer, 0, VK_INDEX_TYPE_UINT16);
-        uint32_t first=0;
-        if(draw->blocks)for(uint32_t j=0;j<draw->index_count;j+=BLOCK_INDICES){
+        if(draw->blocks)for(uint32_t j=first+BLOCK_INDICES;j<draw->index_count;j+=BLOCK_INDICES){
             MeshBlock *b=&draw->blocks[j/BLOCK_INDICES];
-            if(!outside_box(b->low,b->high,world_to_proj))continue;
+            if(!outside_box(b->low,b->high,cull_matrix))continue;
             if(first<j)vkCmdDrawIndexed(rt->cmd,j-first,1,first,0,0);
             first=j+BLOCK_INDICES;
         }
@@ -1971,7 +2084,7 @@ int vk_runtime_draw(VkRuntime *rt, int eye, uint32_t image_index, VkExtent2D ext
     if (rt->graph_count || interactive) {
         // Both eyes use the same head center. Keep the original swap order for ties.
         uint32_t *order=rt->graph_order;
-        if (!eye) {
+        if (resort) {
             uint32_t ordered=0;
             float depth[320];
             for (uint32_t i=0;i<rt->graph_count && ordered<320;i++)
@@ -2072,9 +2185,11 @@ void vk_runtime_destroy(VkRuntime *rt) {
         free(draw->uniform);
         free(draw->constants);
         free(draw->blocks);
+        free(draw->detail_push);
     }
     for (uint32_t i = 0; i < rt->variant_count; i++) {
         if (rt->variants[i].cache_pipeline) vkDestroyPipeline(rt->device, rt->variants[i].cache_pipeline, NULL);
+        if (rt->variants[i].depth_pipeline) vkDestroyPipeline(rt->device, rt->variants[i].depth_pipeline, NULL);
         if (rt->variants[i].bake_pipeline) vkDestroyPipeline(rt->device, rt->variants[i].bake_pipeline, NULL);
         if (rt->variants[i].pipeline) vkDestroyPipeline(rt->device, rt->variants[i].pipeline, NULL);
         if (rt->variants[i].vert) vkDestroyShaderModule(rt->device, rt->variants[i].vert, NULL);
