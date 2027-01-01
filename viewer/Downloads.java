@@ -22,6 +22,25 @@ final class Downloads {
         }
         return catalog.get(key);
     }
+    static void restoreLegacy(Context c){
+        File dir=c.getExternalFilesDir(null);
+        if(dir==null)return;
+        File backup=new File(dir,"stage650.backup");
+        if(!backup.isFile())return;
+        find(c,"");
+        for(String key:catalog.keySet())if(!ready(c,key))status.put(key,"正在迁移");
+        queue.execute(()->{
+            try{
+                Legacy.restore(new File(c.getFilesDir(),"environments"),backup,catalog.values());
+                if(!backup.delete())android.util.Log.w("Horizon","Backup retained");
+                android.util.Log.i("Horizon","Stage 650 migration complete");
+            }catch(Exception e){
+                android.util.Log.e("Horizon","Backup retained for next launch",e);
+            }finally{
+                for(String key:catalog.keySet())status.remove(key,"正在迁移");
+            }
+        });
+    }
     static File root(Context c,String key){
         File fresh=new File(c.getFilesDir(),"environments/"+key);
         return fresh.isDirectory()?fresh:new File(c.getFilesDir(),"pack");

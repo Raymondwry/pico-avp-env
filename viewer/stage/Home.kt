@@ -104,7 +104,7 @@ internal object Home {
         }
     }
 
-    class WristPair(activity: ComponentActivity, click: Consumer<Boolean>) {
+    class WristControl(activity: ComponentActivity, click: Runnable) {
         var gaze by mutableIntStateOf(-1)
         var hovered = -1
             private set
@@ -117,16 +117,12 @@ internal object Home {
                 PicoTheme {
                     // The tracking ray and attachment size are in texture pixels.
                     CompositionLocalProvider(LocalDensity provides Density(1f)) {
-                        Column(Modifier.fillMaxSize()) {
-                            listOf("环境", "应用").forEachIndexed { index, text ->
-                                val selected = gaze == index
-                                Target(Modifier.weight(1f).fillMaxWidth().padding(36.dp), text,
-                                    56.dp, if (selected) Color(0xff949494) else gold,
-                                    { click.accept(index == 1) }, zoom = 1.22f, tracked = selected,
-                                    hover = { if (it) hovered = index else if (hovered == index) hovered = -1 }
-                                ) { Label(text, 58, ink) }
-                            }
-                        }
+                        val selected = gaze == 0
+                        Target(Modifier.fillMaxSize().padding(36.dp), "环境",
+                            56.dp, if (selected) Color(0xff949494) else gold,
+                            { click.run() }, zoom = 1.22f, tracked = selected,
+                            hover = { hovered = if (it) 0 else -1 }
+                        ) { Label("环境", 58, ink) }
                     }
                 }
             }

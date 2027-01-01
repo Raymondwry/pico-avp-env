@@ -9,6 +9,7 @@ public final class StageApp extends android.app.Application {
     @Override public void onCreate() {
         super.onCreate();
         // The launcher activity's manifest metadata registers its Stage.
+        Downloads.restoreLegacy(this);
         SpatialApp.INSTANCE.initialize(this);
     }
 }

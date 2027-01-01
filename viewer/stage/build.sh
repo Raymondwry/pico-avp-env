@@ -21,13 +21,16 @@ spirv-val "$out/assets/resolve.spv"
 "$gradle" -p stage --project-cache-dir "$PWD/cache/stage/gradle" assembleRelease
 cp cache/stage/build/outputs/apk/release/*-unsigned.apk "$out/raw.apk"
 (cd "$out" && zip -q -0 raw.apk lib/arm64-v8a/libhorizon_stage.so assets/resolve.spv)
-python3 - "$out/raw.apk" <<'PY'
+python3 stage/optimize_materials.py Horizon.apk "$out/optimized"
+python3 - "$out/raw.apk" "$out/optimized" <<'PY'
 import zipfile,sys,shutil
+from pathlib import Path
 # Android expects classic ZIP. Its offsets are unsigned, unlike Python's
 # conservative 2 GiB default. Reserve headroom for alignment and signing.
 zipfile.ZIP64_LIMIT=0xff000000
 def copy(src,dst,item):
- with src.open(item) as reader,dst.open(item.filename,'w') as writer:
+ override=Path(sys.argv[2])/item.filename
+ with (override.open("rb") if override.is_file() else src.open(item)) as reader,dst.open(item.filename,'w') as writer:
   shutil.copyfileobj(reader,writer,1024*1024)
 with zipfile.ZipFile(sys.argv[1],'a',allowZip64=False) as dst,zipfile.ZipFile('Horizon.apk') as src:
  keys=[line.split()[0] for line in src.read('assets/catalog.txt').decode().splitlines() if line.strip()]

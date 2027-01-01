@@ -42,7 +42,7 @@ dependencies {
 }
 tasks.register('stageSources', Sync) {
     from('.') { include '*.java', '*.kt' }
-    from('..') { include 'Downloads.java', 'ScenePack.java' }
+    from('..') { include 'Downloads.java', 'ScenePack.java', 'Legacy.java' }
     into '../cache/stage/src'
 }
 preBuild.dependsOn stageSources

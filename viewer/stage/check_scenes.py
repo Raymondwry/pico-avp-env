@@ -11,9 +11,18 @@ PACKAGE = "local.pico.horizon.stage56"
 ACTIVITY = PACKAGE + "/local.pico.horizon.HorizonStage"
 
 
-def variants(apk):
+def variants(apk, installed=False):
     with zipfile.ZipFile(apk) as archive:
         names = set(archive.namelist())
+        if installed:
+            for line in archive.read("assets/catalog.txt").decode().splitlines():
+                if not line.strip():
+                    continue
+                key, _, night, *_ = line.split()
+                if f"assets/scene/{key}/scene.json" not in names:
+                    yield f"maps/{key}/{'Day' if key == 'Starfish' else 'Sky'}.ktx"
+                    if night == "1":
+                        yield f"maps/{key}/Night.ktx"
         for entry in sorted(names):
             match = re.fullmatch(r"assets/scene/([A-Za-z]+)/scene.json", entry)
             if not match:
@@ -25,6 +34,22 @@ def variants(apk):
                     continue
                 archive.getinfo("assets/" + path)
                 yield path
+
+
+def verify_eyes(image, seen):
+    from PIL import Image
+    import hashlib
+    with Image.open(image) as pair:
+        if pair.size != (1280, 2560):
+            raise ValueError(f"Invalid capture dimensions: {image}")
+        for y in (0, 1280):
+            eye = pair.crop((0, y, 1280, y + 1280)).convert("RGB")
+            if all(low == high for low, high in eye.getextrema()):
+                raise ValueError(f"Blank eye at {image} y={y}")
+            digest = hashlib.sha256(eye.tobytes()).digest()
+            if digest in seen:
+                raise ValueError(f"Duplicate eye at {image} y={y} and {seen[digest]}")
+            seen[digest] = (image, y)
 
 
 def adb(*args, timeout=20):
@@ -56,9 +81,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("apk", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--installed", action="store_true",
+                        help="Also test the catalog (all packs must already be installed)")
+    parser.add_argument("--verify-eyes", action="store_true",
+                        help="Check for blank and duplicate eyes using Pillow")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    paths = list(variants(args.apk))
+    paths = list(variants(args.apk, args.installed))
     if len(paths) not in (4, 21):
         raise ValueError(f"Unexpected number of environments: {len(paths)} variants")
     # Start with a different scene if the first scene is already active.
@@ -66,9 +95,11 @@ if __name__ == "__main__":
     active = re.findall(r"ready (maps/\w+/\w+\.ktx)", recent)
     if active and active[-1] == paths[0]:
         paths.reverse()
-    seen = {}
+    seen, eyes = {}, {}
     for scene in paths:
         checksum = capture(scene, args.output)
+        if args.verify_eyes:
+            verify_eyes(args.output / (scene[5:-4].replace("/", "-") + ".png"), eyes)
         if checksum in seen:
             raise ValueError(f"Duplicate capture: {scene} and {seen[checksum]}")
         seen[checksum] = scene

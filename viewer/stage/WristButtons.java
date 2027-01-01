@@ -33,7 +33,7 @@ final class WristButtons {
     private static final String TAG = "WristButtons";
     private static final float WIDTH = .072f, HEIGHT = .036f, MARGIN = .009f;
     private static final int CELL_WIDTH = 304, CELL_HEIGHT = 184;
-    private static final float OFFSET = CELL_HEIGHT * HEIGHT / 240f;
+    private static final float LIFT = .045f + CELL_HEIGHT * HEIGHT / 120f;
     private static final Vector3 LOOK = new Vector3(0, 0, -1);
     private final HorizonStage activity;
     private final Consumer<Boolean> openPanel;
@@ -71,7 +71,11 @@ final class WristButtons {
     }
 
     void start() {
-        if (closed || running || activity.isFinishing() || activity.isDestroyed()) return;
+        if (closed || activity.isFinishing() || activity.isDestroyed()) return;
+        if (running) {
+            if (!HorizonStage.needsStart(hands.provider)) return;
+            stop();
+        }
         try {
             // The renderer owns HMD and eye tracking. Only start our hand stream.
             head.reset();
@@ -111,14 +115,14 @@ final class WristButtons {
         return running && activity.controlsFocused() && !activity.isFinishing() && !activity.isDestroyed();
     }
 
-    private void activate(Wrist target, boolean apps, boolean pinch) {
+    private void activate(Wrist target, boolean pinch) {
         long now = SystemClock.elapsedRealtime();
         if (!target.visible || !active() || now < nextClick) return;
         // PICO may also deliver a click on release of the same pinch.
         nextClick = now + 400;
         if (pinch) target.suppressClick = true;
-        Log.i(TAG, (apps ? "apps" : "environment") + (pinch ? " pinch" : " click"));
-        openPanel.accept(apps);
+        Log.i(TAG, "environment" + (pinch ? " pinch" : " click"));
+        openPanel.accept(false);
     }
 
     private void update(long frameTimeNanos) {
@@ -161,10 +165,10 @@ final class WristButtons {
                 }
                 left.show(pose, target);
                 right.show(pose, target);
-                if (confirm && target != null) activate(target, target.apps, true);
+                if (confirm && target != null) activate(target, true);
                 else if (confirm && owner != null) {
-                    int hover = owner.pair.getHovered();
-                    if (hover >= 0) activate(owner, hover == 1, true);
+                    int hover = owner.control.getHovered();
+                    if (hover >= 0) activate(owner, true);
                 }
                 if (!left.held && !right.held) {
                     left.release(now);
@@ -189,22 +193,22 @@ final class WristButtons {
 
     private final class Wrist {
         final Entity entity = new Entity();
-        final Home.WristPair pair;
+        final Home.WristControl control;
         final TransformComponent transform = entity.getComponents().get(TransformComponent.class);
         final float size = ManifestContainerSizeKt.convertMetersToPxGlobal(1f) * WIDTH / 240f;
         Vector3 center, localCenter, thumb, index;
-        boolean apps, visible, armed, held, suppressClick;
+        boolean visible, armed, held, suppressClick;
 
         Wrist() {
-            pair = new Home.WristPair(activity, tab -> {
-                if (!suppressClick) activate(this, tab, false);
+            control = new Home.WristControl(activity, () -> {
+                if (!suppressClick) activate(this, false);
             });
         }
 
         void attach(SpatialView view) {
             AttachmentPanelComponent panel = new AttachmentPanelComponent(
-                    activity, CELL_WIDTH, CELL_HEIGHT * 2, AttachmentPanelComponent.Alignment.CENTER);
-            panel.setContent(pair.getRoot());
+                    activity, CELL_WIDTH, CELL_HEIGHT, AttachmentPanelComponent.Alignment.CENTER);
+            panel.setContent(control.getRoot());
             entity.setEnabled(false);
             entity.getComponents().set(AttachmentPanelComponent.class, panel);
             view.addEntity(entity);
@@ -225,8 +229,8 @@ final class WristButtons {
                 wrist = local;
             }
             if (wrist == null || wrist.getY() < -(visible ? .70f : .62f)) return;
-            // Anchor the bottom row just above the wrist, independent of finger motion.
-            localCenter = wrist.plus(new Vector3(0, .045f + OFFSET, 0));
+            // Keep the environment control at its original upper-row position.
+            localCenter = wrist.plus(new Vector3(0, LIFT, 0));
             center = pose.getPosition().plus(pose.getRotation().rotateVector(localCenter));
         }
 
@@ -246,8 +250,6 @@ final class WristButtons {
             float t = local.getZ() / ray.getZ();
             float x = local.getX() - t * ray.getX(), y = local.getY() - t * ray.getY();
             // y is the panel center minus the ray intersection in head space.
-            apps = y > 0;
-            y = Math.abs(y) - OFFSET;
             // Distance to the capsule's center segment, including gaze tolerance.
             float dx = Math.max(0, Math.abs(x) - (WIDTH - HEIGHT) / 2);
             float radius = HEIGHT / 2 + MARGIN;
@@ -293,7 +295,7 @@ final class WristButtons {
             position.invoke(transform, local.getPosition());
             rotation.invoke(transform, local.getQuaternion());
             scale.invoke(transform, local.getScale());
-            pair.setGaze(focused == this ? (apps ? 1 : 0) : -1);
+            control.setGaze(focused == this ? 0 : -1);
             if (!visible) entity.setEnabled(true);
             visible = true;
         }
@@ -307,7 +309,7 @@ final class WristButtons {
             suppressClick = false;
             if (!visible) return;
             visible = false;
-            pair.setGaze(-1);
+            control.setGaze(-1);
             entity.setEnabled(false);
         }
     }

@@ -19,12 +19,14 @@ import com.pico.spatial.tracking.hmd.*;
 import com.pico.spatial.tracking.eye.*;
 
 public final class HorizonStage extends ComponentActivity {
- private static final int TILE=3840;
- private static final int WIDTH=TILE+TILE/2+TILE/3;
+ private static final int TILE=4032;
+ private static final int WIDTH=2*TILE;
  // Keep compositor filtering inside each face, including at stereo and atlas seams.
  private static final int GUARD=6;
  private static final float EYE_HEIGHT=1.55f;
- private static final float RADIUS=60f;
+ // Only the physical video carrier changes. face_matrix compensates for
+ // each eye's offset, leaving authored world coordinates and IPD intact.
+ private static final float RADIUS=18f;
  // Signed XYZ axes: right, up and forward. Each column spans one eye's height.
  private static final int[][] FACES={{3,2,1},{-3,2,-1},
    {1,3,2},{1,-3,-2},{1,2,-3},{-1,2,3}};
@@ -42,21 +44,39 @@ public final class HorizonStage extends ComponentActivity {
   float radius=RADIUS;
   for(int face=0;face<FACES.length;face++){
    int[] f=FACES[face];
-   int span=face==4?TILE:face<2?TILE/2:TILE/3;
+   // Three horizontal faces have identical density. The remaining
+   // half-size square holds the floor and four guarded ceiling patches.
+   int span=face==4?TILE:face==2||face==3?TILE/3:TILE/2;
    int left=face==4?0:face<2?TILE:TILE+TILE/2;
-   int tileY=face==4?0:(face<2?face:face==5?2:face-2)*span;
-   int base=vertices.size();
-   for(int i=0;i<4;i++){
-    int x=i%2,y=i/2;
-    float[] p=new float[3],local={2*x-1,1-2*y,1};
-    for(int a=0;a<3;a++)p[Math.abs(f[a])-1]=Math.signum(f[a])*local[a]*radius;
-    vertices.add(new Vector3(p[0],p[1],p[2]));
-    int visible=span-2*GUARD-1;
-    float u=(left+GUARD+.5f+x*visible)/WIDTH;
-    float v=(tileY+GUARD+.5f+y*visible)/TILE;
-    coords.add(new Vector2(u,invert?1-v:v));
+   int tileY=face==1||face==3?TILE/2:0;
+   float guard=GUARD+.5f;
+   float[] projected={guard,span*.25f,span*.5f,span*.75f,span-guard};
+   float[] atlas={guard*.75f,span*.1875f,span*.5f,span*.8125f,span-guard*.75f};
+   for(int piece=0;piece<(face==2?4:1);piece++){
+    int base=vertices.size(),x0=0,y0=0,length=5;
+    int u0=left,v0=tileY;
+    if(face==2){
+     // Match scatter_ceiling. Three guard texels at each internal edge
+     // are taken from the opposite half, without rescaling the image.
+     int i=piece%2,j=piece/2,q=span/2;
+     x0=i*2;y0=j*2;length=3;
+     u0=left+(i==0?2:j)*q-(i==0?3:q-3);
+     v0=TILE/2+(i==0?j:2)*q-(j==0?3:q-3);
+    }
+    for(int y=y0;y<y0+length;y++)for(int x=x0;x<x0+length;x++){
+     float px=(projected[x]-guard)/(span-2*guard);
+     float py=(projected[y]-guard)/(span-2*guard);
+     float[] p=new float[3],local={2*px-1,1-2*py,1};
+     for(int a=0;a<3;a++)p[Math.abs(f[a])-1]=Math.signum(f[a])*local[a]*radius;
+     vertices.add(new Vector3(p[0],p[1],p[2]));
+     float u=(u0+atlas[x])/WIDTH,v=(v0+atlas[y])/TILE;
+     coords.add(new Vector2(u,invert?1-v:v));
+    }
+    for(int y=0;y<length-1;y++)for(int x=0;x<length-1;x++){
+     int corner=base+y*length+x;
+     for(int i:new int[]{0,length,1,1,length,length+1})indices.add(corner+i);
+    }
    }
-   for(int i:new int[]{0,2,1,1,2,3})indices.add(base+i);
   }
   return MeshResource.createWithMeshModel(new MeshModel(vertices,indices,null,null,coords),
    new BoundingBox(new Vector3(0,0,0),new Vector3(radius,radius,radius)),"HorizonCube");
@@ -99,6 +119,8 @@ public final class HorizonStage extends ComponentActivity {
  private volatile boolean running;
  private volatile boolean closed;
  private boolean captured;
+ private volatile boolean detailCapture,rearCapture,diagnose;
+ private volatile float probePitch=Float.NaN,probeYaw=Float.NaN;
  private android.media.MediaPlayer audio;
 
  private static float distance2(Vector3 a,Vector3 b){
@@ -119,9 +141,17 @@ public final class HorizonStage extends ComponentActivity {
    return running&&!closed&&!switching;
   }
  }
+ // Called at most once every two seconds from the render thread.
+ private int thermalLevel(){
+  try{
+   android.os.PowerManager pm=getSystemService(android.os.PowerManager.class);
+   return pm==null?0:pm.getCurrentThermalStatus();
+  }catch(RuntimeException unavailable){return 0;}
+ }
  private float[] pose(){
   if(!running||switching)return null;
   camera[13]=camera[14]=camera[15]=0;
+  if(rearCapture||Float.isFinite(probePitch)||Float.isFinite(probeYaw))return sampleGaze();
   HMDTrackingData sample=tracking.getLatestData();
   if(sample==null)return camera;
   HMDPose pose=sample.getHmdPose();
@@ -155,6 +185,38 @@ public final class HorizonStage extends ComponentActivity {
   camera[9]=p.getX()-center.getX();
   camera[10]=p.getY()-center.getY();
   camera[11]=p.getZ()-center.getZ();
+  return sampleGaze();
+ }
+ // Called again just before the detail passes. Keep the stereo pose fixed.
+ private float[] sampleGaze(){
+  float pitch=probePitch,yaw=probeYaw;
+  if(Float.isFinite(pitch)||Float.isFinite(yaw)){
+   // Diagnostic stereo capture only. Replay a fixed seam view without
+   // depending on where the headset is resting on the desk.
+   if(!Float.isFinite(pitch))pitch=0;
+   if(!Float.isFinite(yaw))yaw=0;
+   float cy=(float)Math.cos(yaw),sy=(float)Math.sin(yaw);
+   float cp=(float)Math.cos(pitch),sp=(float)Math.sin(pitch);
+   camera[0]=camera[2]=camera[9]=camera[10]=0;
+   camera[1]=eyeHeight;camera[11]=-.256f;
+   camera[3]=cy;camera[4]=0;camera[5]=sy;
+   camera[6]=sy*cp;camera[7]=sp;camera[8]=-cy*cp;
+   camera[13]=camera[6];camera[14]=camera[7];camera[15]=camera[8];
+   return camera;
+  }
+  if(rearCapture){
+   camera[0]=camera[2]=0;camera[1]=eyeHeight;
+   camera[3]=-1;camera[4]=camera[5]=camera[6]=camera[7]=0;camera[8]=1;
+   camera[9]=camera[10]=0;camera[11]=-.256f;
+   camera[13]=camera[14]=0;camera[15]=1;
+   return camera;
+  }
+  if(detailCapture){
+   camera[13]=0;camera[14]=0;camera[15]=-1;
+   return camera;
+  }
+  camera[13]=camera[14]=camera[15]=0;
+  long now=android.os.SystemClock.elapsedRealtime();
   EyeTrackingData gaze=eyeActive?eyes.getLatestData():null;
   if(gaze!=null){
    if(gaze.getTimestamp()!=lastEyeStamp){lastEyeStamp=gaze.getTimestamp();eyeUpdated=now;}
@@ -179,10 +241,30 @@ public final class HorizonStage extends ComponentActivity {
    startAudio(path);
    captured=true;
    if(!getIntent().getBooleanExtra("capture",false)){requestTracking();return;}
-   String file=path.substring(5,path.length()-4).replace('/','-')+".png";
+   boolean floor=getIntent().getBooleanExtra("floor",false);
+   boolean atlas=Float.isFinite(probePitch)||Float.isFinite(probeYaw);
+   String file=(atlas?"atlas-":floor?"floor-":detailCapture?"detail-":"")+path.substring(5,path.length()-4).replace('/','-')+".png";
    // Capture both eyes from one presented atlas, before the system overlays.
-   android.graphics.Bitmap image=android.graphics.Bitmap.createBitmap(1280,2560,android.graphics.Bitmap.Config.ARGB_8888);
-   android.view.PixelCopy.request(surface,new android.graphics.Rect(0,0,TILE,TILE*2),image,status->{
+   // Native texels for comparing distant detail, without PixelCopy resizing.
+   int w=detailCapture?TILE:1280,h=detailCapture?960:2560;
+   android.graphics.Rect crop=detailCapture?new android.graphics.Rect(0,(TILE-h)/2,TILE,(TILE+h)/2):
+       new android.graphics.Rect(0,0,TILE,TILE*2);
+   if(rearCapture){
+    w=h=TILE/2;
+    int x=TILE+TILE/2,y=0;
+    crop=new android.graphics.Rect(x,y,x+w,y+h);
+   }
+   if(floor){
+    w=h=TILE/3;
+    int x=TILE+TILE/2,y=TILE/2;
+    crop=new android.graphics.Rect(x,y,x+w,y+h);
+   }
+   if(atlas){
+    w=h=TILE;
+    crop=new android.graphics.Rect(0,0,WIDTH,TILE*2);
+   }
+   android.graphics.Bitmap image=android.graphics.Bitmap.createBitmap(w,h,android.graphics.Bitmap.Config.ARGB_8888);
+   android.view.PixelCopy.request(surface,crop,image,status->{
     if(status!=0){Log.w("HorizonStage","capture="+status);return;}
     new Thread(()->{
      try(java.io.FileOutputStream stream=new java.io.FileOutputStream(new java.io.File(getExternalFilesDir(null),file))){
@@ -285,6 +367,9 @@ public final class HorizonStage extends ComponentActivity {
  }
  @Override protected void onNewIntent(android.content.Intent intent){
   super.onNewIntent(intent);setIntent(intent);
+  if(!intent.getBooleanExtra("capture",false)){
+   rearCapture=detailCapture=diagnose=false;probePitch=probeYaw=Float.NaN;
+  }
   if(panel==null)return;
   String path=intent.getStringExtra("path");
   if(valid(path))select(path);else panel.show(intent.getBooleanExtra("apps",false));
@@ -295,8 +380,44 @@ public final class HorizonStage extends ComponentActivity {
   else if(panel.isShowing())panel.hide();
   else panel.show(false);
  }
+ private boolean diagnose(){return diagnose;}
+ private void saveLayer(java.nio.ByteBuffer data,int w,int h,int depth,String name){
+  byte[] bytes=new byte[data.remaining()];
+  data.get(bytes);
+  java.io.File dir=getExternalFilesDir(null);
+  try(java.io.FileOutputStream raw=new java.io.FileOutputStream(new java.io.File(dir,name+".bin"))){
+   raw.write(bytes);
+  }catch(java.io.IOException e){Log.e("HorizonStage","saveLayer",e);return;}
+  android.graphics.Bitmap image=android.graphics.Bitmap.createBitmap(w,h,android.graphics.Bitmap.Config.ARGB_8888);
+  int[] pixels=new int[w*h];
+  if(depth!=0){
+   java.nio.FloatBuffer z=java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
+   for(int i=0;i<pixels.length;i++){
+    float v=z.get();
+    int g=v>=1f?0:Math.max(0,Math.min(255,(int)((1f-v)*255f)));
+    pixels[i]=0xff000000|(g*0x010101);
+   }
+  }else for(int i=0;i<pixels.length;i++){
+   int p=i*4;
+   pixels[i]=0xff000000|((bytes[p]&255)<<16)|((bytes[p+1]&255)<<8)|(bytes[p+2]&255);
+  }
+  image.setPixels(pixels,0,w,0,0,w,h);
+  try(java.io.FileOutputStream png=new java.io.FileOutputStream(new java.io.File(dir,name+".png"))){
+   image.compress(android.graphics.Bitmap.CompressFormat.PNG,100,png);
+   Log.i("HorizonStage","layer ready "+name+".png");
+  }catch(java.io.IOException e){Log.e("HorizonStage","saveLayer",e);}
+ }
  private void startRenderer(){
   if(!running||closed||worker!=null||surface==null||selected==null)return;
+  detailCapture=getIntent().getBooleanExtra("capture",false)&&getIntent().getBooleanExtra("detail",false);
+  rearCapture=detailCapture&&getIntent().getBooleanExtra("rear",false);
+  float pitch=getIntent().getFloatExtra("probePitch",Float.NaN);
+  float yaw=getIntent().getFloatExtra("probeYaw",Float.NaN);
+  boolean capture=getIntent().getBooleanExtra("capture",false);
+  diagnose=capture&&getIntent().getBooleanExtra("diagnose",false);
+  probePitch=capture&&Math.abs(pitch)<=90?(float)Math.toRadians(pitch):Float.NaN;
+  probeYaw=capture&&Math.abs(yaw)<=180?(float)Math.toRadians(yaw):Float.NaN;
+  if(diagnose&&!Float.isFinite(probePitch)&&!Float.isFinite(probeYaw))probePitch=(float)Math.toRadians(-40);
   String path=selected,key=path.split("/")[1];
   boolean night=path.endsWith("/Night.ktx");
   String root=Downloads.root(this,key).getAbsolutePath();
@@ -317,9 +438,27 @@ public final class HorizonStage extends ComponentActivity {
   },"HorizonRenderer");
   worker.start();
  }
+ // Spatial focus can arrive before onStart after a headset sleep cycle.
+ // Reconcile on the UI thread even if no further focus event is delivered.
+ private final android.os.Handler trackingHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+ private final Runnable reconcileTracking=new Runnable(){
+  public void run(){
+   if(!running||closed)return;
+   startTracking();
+   trackingHandler.postDelayed(this,1000);
+  }
+ };
+ static boolean needsStart(com.pico.spatial.tracking.DataProvider<?> provider){
+  switch(provider.getState()){
+   case STARTED: case PENDING:return false;
+   default:return true;
+  }
+ }
  @Override public void onStart(){
   super.onStart();
   synchronized(lifecycle){recenter=true;running=true;lifecycle.notifyAll();}
+  trackingHandler.removeCallbacks(reconcileTracking);
+  reconcileTracking.run();
   if(captured&&worker!=null&&audio!=null&&!audio.isPlaying())audio.start();
   startRenderer();
  }
@@ -348,15 +487,16 @@ public final class HorizonStage extends ComponentActivity {
  }
  void startTracking(){
   if(!controlsFocused())return;
-  if(!headActive){
+  if(!headActive||needsStart(tracking)){
    Log.i("HorizonStage","tracking="+tracking.start());headActive=true;recenter=true;
   }
-  if(!eyeActive&&checkSelfPermission(EYE_PERMISSION)==0){
+  if((!eyeActive||needsStart(eyes))&&checkSelfPermission(EYE_PERMISSION)==0){
    Log.i("HorizonStage","eye tracking="+eyes.start());eyeActive=true;
   }
   if(wrists!=null&&checkSelfPermission(HAND_PERMISSION)==0)wrists.start();
  }
  @Override public void onStop(){
+  trackingHandler.removeCallbacks(reconcileTracking);
   running=false;if(audio!=null&&audio.isPlaying())audio.pause();
   if(wrists!=null)wrists.stop();
   if(eyeActive){eyeActive=false;eyes.stop();}
